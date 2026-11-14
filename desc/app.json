@@ -1,7 +1,7 @@
 {
   "uuid": "<APP_UUID>",
   "name": "MD/Speccy: ZX Spectrum 128K",
-  "description": "MD/Speccy turns your SidecarT into a ZX Spectrum 128K running on your Atari ST! It comes with 2 great demos and you can add more simply by adding your favourite .z80 and .sna files into the /speccy folder on your SD card. For more information, visit <a href=\"https://neilrackett.com/atarist\">neilrackett.com</a>.",
+  "description": "A fully functional ZX Spectrum 128K emulator for your Atari ST with SidecarTridge Multi-device, ready and waiting to run all your classic games in .z80 and .sna format straight from your SD card! Find out more at <a href=\"https://neilrackett.com/atarist/md-speccy\">neilrackett.com</a>.",
   "image": "https://downloads.neilrackett.com/md-speccy/image.webp",
   "tags": [
     "Emulator",
