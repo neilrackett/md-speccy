@@ -21,7 +21,10 @@ static const SettingsConfigEntry defaultEntries[] = {
     {PARAM_WIFI_POWER, SETTINGS_TYPE_INT, "0"},
     {PARAM_WIFI_RSSI, SETTINGS_TYPE_BOOL, "true"},
     {PARAM_WIFI_SCAN_SECONDS, SETTINGS_TYPE_INT, "10"},
-    {PARAM_WIFI_SSID, SETTINGS_TYPE_STRING, ""}};
+    {PARAM_WIFI_SSID, SETTINGS_TYPE_STRING, ""},
+    // The end: gconfig_init() passes the most entries there could be, and
+    // an empty key is where settings_init() stops.
+    {"", SETTINGS_TYPE_STRING, ""}};
 
 enum {
   CONFIG_BUFFER_SIZE = 4096,

@@ -1577,29 +1577,60 @@ static const uint8_t duty_att[33] = {
     2,   2,  2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
 };
 
+// The beeper bits to keep in the ring after a fill, so that one that comes
+// early still finds a whole frame's worth: about 10 ms of them, a little
+// more than a full repaint and an Xpad driver together hold zx_exec() up.
+#define AUDIO_RESERVE_BITS 1500
+
+// How many beeper bits to use for one VBL. zx_exec() makes a frame's worth
+// in a burst and the fill lands somewhere in the middle of it, so using
+// whatever is there bent the pitch each time the burst was early or late,
+// by up to 14% when FLASH repainted the screen. This uses a frame's worth,
+// which is what a VBL gets, and leans on it very slightly (by 1/32 of how
+// far the ring's average level is out) to hold the reserve. Only when the
+// emulator can't keep up does it use what there is.
+static uint32_t audio_take(uint32_t avail) {
+    static int32_t level = 0;    // average left after a fill, in ticks
+    static int32_t ticks = 0;    // under a bit's worth (16), carried over
+    const int32_t total = AUDIOBUF_LEN * 32;
+    const int32_t frame_ticks =
+        (EMU.zx.frame_scan_lines + 1) * EMU.zx.scanline_period;
+    const int32_t room = (total - frame_ticks / 16) / 2;   // a high scan-p
+    const int32_t reserve = room < 0 ? 0 :
+        room < AUDIO_RESERVE_BITS ? room : AUDIO_RESERVE_BITS;
+
+    level += (int32_t)avail - frame_ticks / 16 - level / 16;
+    ticks += frame_ticks + (level - reserve * 16) / 32;
+    if (ticks < 0) ticks = 0;
+    const uint32_t take = (uint32_t)ticks / 16;
+    ticks &= 15;
+    return take < avail ? take : avail;
+}
+
 void zxemu_audio_fill(uint8_t *buf, uint32_t bytes) {
     // The emulator samples the 1-bit beeper into zx.audiobuf during
-    // zx_exec(). Each per-VBL fill decimates the bits produced since
-    // the last one into whatever format the m68k-detected back-end
-    // consumes: 112 (vA,vB) YM volume pairs, or 500 signed 8-bit PCM
-    // samples for STE DMA sound (see audio_set_mode).
+    // zx_exec(). Each per-VBL fill decimates a frame's worth of the bits
+    // (audio_take) into whatever format the m68k-detected back-end
+    // consumes: 112 (vA,vB) YM volume pairs, or about 500 signed 8-bit
+    // PCM samples for STE DMA sound (see audio_set_mode).
     const audio_mode_t mode = audio_get_mode();
     if (mode == AUDIO_MODE_SILENT) {
         memset(buf, 0, bytes);
         return;
     }
     const bool dma = (mode == AUDIO_MODE_DMA);
-    const uint32_t nsamp = dma ? bytes : bytes / 2;
+    // The DMA chip plays whole words, so an odd length's last byte is unheard.
+    const uint32_t nsamp = dma ? bytes & ~1u : bytes / 2;
     const uint32_t total = AUDIOBUF_LEN * 32;   // total beeper-sample bits
     static uint32_t rd = 0;                     // last consumed bit index
     uint32_t w = EMU.zx.audiobuf_byte * 32 + EMU.zx.audiobuf_bit;
-    uint32_t avail = (w - rd) & (total - 1);
+    const uint32_t take = audio_take((w - rd) & (total - 1));
 
     // Peak level follows the menu volume: 0..20 -> YM 0..15 / PCM 0..127.
     const uint8_t vmax = (uint8_t)((EMU.volume * 15u) / 20u);
     const int32_t amp = (int32_t)((EMU.volume * 127u) / 20u);
 
-    if (avail < nsamp) {
+    if (take < nsamp) {
         // Too few fresh samples: hold the current beeper level (DC).
         if (dma) {
             const int8_t v = (int8_t)(EMU.zx.beeper_state ? amp : -amp);
@@ -1615,13 +1646,13 @@ void zxemu_audio_fill(uint8_t *buf, uint32_t bytes) {
 
     // Box-filter decimation: average the beeper bits that fall in each
     // output sample's window (the local duty cycle). The window bounds
-    // tile `avail` exactly (Bresenham) -- a fixed avail/nsamp step used
+    // tile `take` exactly (Bresenham) -- a fixed take/nsamp step used
     // to drop the division remainder, skipping ~0.4 ms of audio timeline
     // per fill, which phase-jumped every sustained tone 50 times a second.
     uint32_t idx = rd;
     uint32_t taken = 0;
     for (uint32_t i = 0; i < nsamp; i++) {
-        const uint32_t end = (avail * (i + 1)) / nsamp;
+        const uint32_t end = (take * (i + 1)) / nsamp;
         const uint32_t n = end - taken;
         uint32_t ones = 0;
         for (; taken < end; taken++) {
@@ -1632,9 +1663,10 @@ void zxemu_audio_fill(uint8_t *buf, uint32_t bytes) {
         if (dma) {
             // Linear PCM: duty 0..n maps straight to -amp..+amp. No
             // companding needed -- unlike the YM's log DAC below, the
-            // DMA sample value IS the amplitude.
-            buf[i] = (uint8_t)(int8_t)(((int32_t)(2u * ones) - (int32_t)n) *
-                                       amp / (int32_t)n);
+            // DMA sample value IS the amplitude. The cart bus swaps the
+            // bytes of a word, so the first sample of each pair goes second.
+            buf[i ^ 1u] = (uint8_t)(int8_t)(
+                ((int32_t)(2u * ones) - (int32_t)n) * amp / (int32_t)n);
         } else {
             // Duty -> YM level via duty_att[]: the DAC is logarithmic,
             // so a linear duty*vmax mapping companded the filtered edge
@@ -1648,5 +1680,5 @@ void zxemu_audio_fill(uint8_t *buf, uint32_t bytes) {
             buf[2*i+1] = v;
         }
     }
-    rd = w;
+    rd = (rd + take) & (total - 1);
 }

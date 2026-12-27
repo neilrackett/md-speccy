@@ -708,14 +708,17 @@ it back to the menu.
 `zxemu_audio_fill(buf, bytes)` decimates the beeper into whichever
 format `audio_get_mode()` reports. The emulator samples the 1-bit beeper
 into `zx.audiobuf` during `zx_exec` (enabled because `SPEAKER_PIN !=
--1`; one bit per 16 ticks into a 256×32-bit ring ≈ 218.75 kHz). Each
-per-VBL fill box-filters the ~5.5 K bits since the last fill into output
-windows whose bounds tile the span exactly (Bresenham — a fixed
-`avail/nsamp` step used to drop the division remainder, ~0.4 ms of
+-1`; one bit per 16 ticks into a 256×32-bit ring). Each per-VBL fill
+box-filters one frame's worth of bits (2,934 on the 48K at the default
+`scan-p`) into output windows whose bounds tile the span exactly
+(Bresenham — a fixed step used to drop the division remainder, ~0.4 ms of
 timeline per fill, phase-jumping every sustained tone at 50 Hz). In
 **DMA mode** each window's duty maps linearly to a signed sample
 (−amp..+amp, amp from the menu volume) — no companding, the PCM value
-IS the amplitude. In **YM mode** duty goes through `duty_att[]`
+IS the amplitude. The samples are stored with each pair the other way
+round (`buf[i ^ 1]`), as the cart bus swaps the bytes of a word; an odd
+length's last byte isn't filled, as the chip plays whole words. In
+**YM mode** duty goes through `duty_att[]`
 (round(−2·log₂ duty) YM steps below the menu-volume peak) so linear
 amplitude tracks duty on the YM's ~3 dB/step logarithmic DAC — a plain
 `duty*vmax` companded the filtered edges into near-silence. Same level
@@ -728,6 +731,20 @@ md-speccy uses the Core 1 timer instead.) The result is approximate on
 YM ("recognisable, not hi-fi") and considerably cleaner on STE DMA,
 where 25 kHz linear PCM resolves the beeper's square edges ~4.5x finer
 than the 5.6 kHz log-DAC path.
+
+**How many bits a fill uses is `audio_take()`'s job; never use whatever
+is in the ring.** `zx_exec` makes a frame's bits in a burst of a few ms
+and the fill lands in the middle of it, so what is there depends on when
+the burst began. Using it all bent the pitch by up to 14% three times a
+second, when FLASH's full repaint held the burst up, and the faster the
+core, the worse. `audio_take()` uses exactly a frame's worth,
+`(frame_scan_lines + 1) * scanline_period / 16` bits, and leans on that by
+1/32 of how far the ring's average level is from `AUDIO_RESERVE_BITS`
+(~10 ms), less when a high `scan-p` leaves no room for it. Validated by
+running the exact C over simulated frame times: within 0.75% once settled,
+in both modes, with an Xpad driver delaying the ack and for `scan-p`
+75-340. EmuMD can't show this, as its emulation takes no time; it does
+show the order of the samples.
 
 **The fill runs in a Core 1 interrupt while `zx_exec` produces on
 Core 0.** It reads `audiobuf_byte` then `audiobuf_bit`, in that order,
@@ -877,7 +894,7 @@ If a boot-time malloc fails, `gconfig_init`/`aconfig_init` fail and
 `main.c` **jumps to Booster** — the symptom is "app launches then lands
 straight back in Booster", which looks like a crash but is a deliberate
 bail. Check heap after every RAM change: `0x20030000 - __bss_end__` in
-the `.map` (currently 27,596 B release / 27,284 B debug).
+the `.map` (currently 27,588 B release / 27,276 B debug).
 
 **Byte arithmetic is not enough**: newlib's full malloc grows the heap
 in **page-rounded (4 KB) sbrk steps**, so without countermeasures a

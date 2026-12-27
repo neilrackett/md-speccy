@@ -64,6 +64,11 @@
     );                                                                        \
     dma_channel_wait_for_finish_blocking(dma_chan);                           \
     dma_channel_unclaim((uint)dma_chan);                                      \
+    /* The stream moves 32-bit words: copy an odd trailing 16-bit word. */   \
+    if ((emulROM_length) & 1u) {                                              \
+      ((uint16_t *)&__rom_in_ram_start__)[(emulROM_length) - 1u] =            \
+          (emulROM)[(emulROM_length) - 1u];                                   \
+    }                                                                         \
   } while (0)
 
 #define CHANGE_ENDIANESS_BLOCK16(dest_ptr_word, size_in_bytes) \
