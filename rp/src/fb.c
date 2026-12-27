@@ -1,7 +1,7 @@
 /**
  * File: fb.c
  * Description: Framebuffer module — owns `fb_screen` and the VBL
- *              frame-sync with the m68k, which copies the single 32 KB
+ *              frame-sync with the m68k, which copies the single 24 KB
  *              cartridge framebuffer to the ST screen each VBL.
  *
  * The framebuffer base is derived from the linker symbol
@@ -21,6 +21,7 @@
 #include "fb_core1.h"
 #include "ikbd.h"
 #include "pico/time.h"
+#include "xpadin.h"
 
 /* VBL frame-sync. The m68k does a cart-bus read at
  * $FB8400 after each blit (see VBLSYNC_ADDR in userfw.s); the
@@ -38,7 +39,7 @@
 static volatile uint32_t s_vbl_seen;
 static uint32_t s_vbl_published;
 
-const struct FB_MODE fb_mode_320x200 = {320, 200, 4};
+const struct FB_MODE fb_mode_picture = {CART_FB_PIC_WIDTH, CART_FB_PIC_ROWS, 4};
 
 struct FB_SCREEN fb_screen;
 
@@ -79,6 +80,8 @@ static void fb_rom3_dispatch(uint16_t sample) {
   /* Sound-capability + buffer-length reports (audio.c owns both
    * windows and the mapping to back-end / refill size). */
   audio_consume_rom3_sample(sample);
+  /* Pad 0's buttons, when an Xpad driver is loaded on the ST. */
+  xpadin_consume_rom3_sample(sample);
 }
 
 void fb_pump_rom3(void) { commemul_poll(fb_rom3_dispatch); }

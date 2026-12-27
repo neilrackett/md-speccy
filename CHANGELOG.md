@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.1.0
+
+- **Gamepads** — a modern gamepad plays as a Kempston joystick through
+  [Xpad](https://github.com/neilrackett/atarist-xpad), when a driver such
+  as COMpad is in the AUTO folder and MD/Speccy is started from the
+  desktop. It works the menu too.
+- **Start it from the desktop** — hold Shift as the ST boots to skip
+  MD/Speccy, then open `MDSPECCY.TOS` on the cartridge's drive (lower-case
+  `c`) when you want it. The boot screen says which version it is.
+- **Faster emulation** — the Z80 core runs in batches instead of a tick at
+  a time and is dispatched through a jump table, for about half the work
+  per frame in simulation.
+- **Less for the ST to do** — only the Spectrum's picture is copied each
+  frame, a fifth less than before, and the border is drawn only when its
+  colour changes. A plain ST playing the beeper used to miss the odd frame.
+- **Cleaner beeper on a plain ST** — the samples now alternate between two
+  buffers, so a refill can't overwrite the ones still playing.
+- **Fixed: exit hung a 512 KB ST** — two pieces of saved state overlapped,
+  so the menu's exit had nothing right to go back to.
+- **Builds stop at the first error** — a failed step used to be skipped,
+  and the build could finish with an old binary in it.
+
 ## v2.0.0
 
 - **ZX Spectrum 128K** — the 128 runs alongside the 48K: all eight RAM

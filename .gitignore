@@ -70,3 +70,11 @@ __pycache__/
 /tosec
 # The emulated microSD card (EmuMD): games are not ours to commit
 /emu/sd/
+
+# Staged from the xpad submodule by target/atarist/build.sh: only
+# ST_WORKING_FOLDER is mounted into the toolkit container, so the ST
+# build needs its own copy of the ABI equates inside this folder.
+# Generated on every build -- lib/xpad is the source of truth.
+/target/atarist/src/inc/xpad.inc
+# The boot banner, generated from version.txt by target/atarist/Makefile.
+/target/atarist/src/version.inc

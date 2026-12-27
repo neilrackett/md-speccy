@@ -9,8 +9,8 @@
  * upstream zx2040 (which described a Pico + ST77xx + GPIO buttons).
  *
  * On this target there is no ST77xx display and no GPIO buttons:
- *   - the "display" is the 320x200 framebuffer that the firmware blits
- *     to the Atari ST each VBL (see fb.h), and
+ *   - the "display" is the 256x192 picture that the firmware copies to
+ *     the middle of the Atari ST's screen each VBL (see fb.h), and
  *   - input is decoded from the Atari ST keyboard / joystick on the
  *     RP2040 and applied directly to the emulator in zxemu.c, via
  *     zx_key_down/zx_key_up (Spectrum keys) and zx_joystick (Kempston).
@@ -52,7 +52,7 @@
 #define ST77_MAX_BRIGHTNESS 100
 
 /* Upstream display defaults. On this target the Spectrum bitmap is
- * shown 1:1, centred in the 320x200 framebuffer, so scaling is always
+ * shown 1:1, centred on the ST's 320x200 screen, so scaling is always
  * 100% and the surrounding margin is the Spectrum border. */
 #define DEFAULT_DISPLAY_SCALING        100
 #define DEFAULT_DISPLAY_BORDERS        1

@@ -135,7 +135,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         romemul.c
         sdcard.c
         select.c
-        settings/settings.c)
+        settings/settings.c
+        xpadin.c)
 
 # Create map/bin/hex/uf2 files
 # 400 MHz sysclk (constants.h) needs the QSPI flash divider raised from
@@ -180,7 +181,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
     ${CMAKE_CURRENT_LIST_DIR}/include
     ${CMAKE_CURRENT_LIST_DIR}/zx
-    ${CMAKE_CURRENT_LIST_DIR}/..)
+    ${CMAKE_CURRENT_LIST_DIR}/..
+    ${REPO_ROOT}/lib/xpad/src)
 
 
 # Use reduced space for ROMs

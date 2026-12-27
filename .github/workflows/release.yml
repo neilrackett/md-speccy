@@ -47,6 +47,14 @@ jobs:
     - name: Checkout the code
       uses: actions/checkout@v4
 
+    - name: Fetch the xpad submodule
+      # The m68k build includes xpad/src/xpad.inc, and it runs before
+      # rp/build.sh (which inits submodules itself), so xpad has to be
+      # brought in here. Only xpad, deliberately: checkout's own
+      # `submodules: true` clones every submodule at depth 1, and a
+      # shallow pico-sdk has no tags for rp/build.sh to pin to.
+      run: git submodule update --init lib/xpad
+
     - name: Set up Python
       # target/atarist/build.sh runs a bare "python", which ubuntu-latest
       # does not have; setup-python puts one on PATH. Stdlib only.

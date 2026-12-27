@@ -42,12 +42,15 @@ ST is the screen, keyboard and speaker.
 
 The repo has two layers:
 
-1. **The framebuffer template** (the foundation) — draw a 320×200
-   16-colour framebuffer on the RP2040, the firmware blits it to the ST
-   each VBL at 50 Hz, with ST keyboard and YM2149 audio for free.
+1. **The framebuffer template** (the foundation) — draw a 16-colour
+   framebuffer on the RP2040, the firmware blits it to the ST each VBL
+   at 50 Hz, with ST keyboard and YM2149 audio for free. Ours has moved
+   away from the upstream template: it holds the Spectrum's 256×192
+   picture only, and the m68k draws the border.
 2. **The MD/Speccy port** (what sits on top) — the emulator, its VRAM→FB
-   decode, ST-keyboard→Kempston input, beeper→YM audio, and SD game
-   loading. Lives in `rp/src/zxemu.c` + `rp/src/zx/`.
+   decode, ST keyboard / joystick / Xpad gamepad → Kempston input,
+   beeper→YM audio, and SD game loading. Lives in `rp/src/zxemu.c` +
+   `rp/src/zx/`.
 
 Public template docs:
 <https://docs.sidecartridge.com/sidecartridge-multidevice/programming/>.
@@ -67,6 +70,10 @@ make tag        # tag HEAD with version.txt and push (triggers release CI)
 
 # Or directly:  ./build.sh <pico|pico_w|sidecartos_16mb> <debug|release> <uuid>
 ```
+
+`lib/xpad` is a submodule the m68k build reads before `rp/build.sh` gets
+to its own submodule update, so a fresh clone needs `git submodule update
+--init lib/xpad` first (both CI workflows do it).
 
 Build flow: `bump_version.sh` (skipped when `SKIP_VERSION_BUMP=1`) syncs
 `version.txt` → `rp/`, `target/`; builds the **m68k target** (`stcmd
@@ -96,6 +103,17 @@ was dropped when input moved to a direct ST→Spectrum keyboard mapping.)
 
 ### Build gotchas
 
+- **The build scripts stop at the first error** (`set -Eeo pipefail` and
+  an `ERR` trap in `build.sh` and `target/atarist/build.sh`). They used
+  to step over a failed step and still exit 0, with a stale
+  `target_firmware.h` or an old UF2 in the result. The m68k script also
+  deletes `target_firmware.h` before regenerating it, so a failure can't
+  leave the old one behind.
+- `target/atarist/build.sh` writes two git-ignored files into the source
+  folder, because only that folder is mounted in the toolkit container:
+  `src/inc/xpad.inc`, a copy of the one in `lib/xpad`, and
+  `src/version.inc`, the boot banner, from `version.txt` (by the
+  `Makefile`). Run it from its own folder.
 - CMake always builds `MinSizeRel` (`-Os`) regardless of the build_type
   arg — a full `Release` previously broke things. `<build_type>` only
   controls `DEBUG_MODE` and the dist filename.
@@ -103,9 +121,7 @@ was dropped when input moved to a direct ST→Spectrum keyboard mapping.)
   after option -D`) can be ignored.
 - `the input device is not a TTY` from `stcmd` → invoked without a PTY.
   `target/atarist/build.sh` exports `STCMD_NO_TTY=1`; export it yourself
-  if calling `stcmd` from a non-TTY context. Without it the m68k build
-  can fail silently and a stale `target_firmware.h` survives → the ST
-  shows garbage while the RP firmware looks fine.
+  if calling `stcmd` from a non-TTY context.
 - **Fast RP-only iteration** (skips the m68k/Docker step; reuses the
   existing `target_firmware.h`):
   ```bash
@@ -168,6 +184,17 @@ it) and write `hatari-event keydown N` / `keyup N` lines with ST
 scancodes (↑ 72, → 77, ← 75, Return 28), a few hundred ms apart.
 `keypress N` sends both at once and drops keys.
 
+To test a gamepad, start MD/Speccy from the desktop with COMpad loaded.
+Put `COMPAD.PRG` in the AUTO folder of a **floppy image**, not of a
+`--harddrive` folder: with one of those Hatari puts code of its own in
+the cartridge slot and ours isn't there. Hold a Shift key from about
+0.3 s after start (at time 0 the press is lost) to skip to the desktop.
+Feed the adapter's side of the serial port with `--rs232-in` /
+`--rs232-out` and `--timer-d true`; run at real speed (`--fast-forward
+off`), as faster than that the firmware's thread is scheduled late and
+pages come out torn. Leave gaps between packets: a pad that never stops
+talking saturates the line.
+
 If Hatari hangs at launch with no output (even `--version`) on macOS,
 it's AppKit's "reopen windows?" alert, hidden behind other windows, left
 by force-killed Hatari instances: `defaults write org.hatari-emu.Hatari
@@ -188,32 +215,79 @@ Every visible pixel goes through this each VBL:
 1. **RP waits for the m68k's end-of-blit ack** — `fb_wait_vbl()` blocks
    until the VBLSYNC read at `$FB8400` shows the m68k has finished copying
    the cart FB; one call per loop paces the app to 50 Hz.
-2. **RP writes ST planar data straight into the cart FB** at `$FA8300`
-   (`update_display()` in `zxemu.c`, through `fb_cursor_t` in `fb.h`).
-   The cart FB's 48-byte chunks are stored **pre-reversed** (so the
-   m68k's predec store lands each chunk at its natural position);
-   `fb_cursor_t` hides that — a 16-pixel group (8 bytes) never straddles
-   a chunk, so it writes whole groups and re-aims at chunk boundaries.
-   There is no RP-side chunky buffer or planar scratch copy any more
-   (the template's `fb_chunked_buffer` + `fb_planar_scratch` + dual-core
-   c2p were removed: 96 KB of RAM, see the RAM budget).
-3. **m68k blits cart FB → ST screen** in `userfw.s` via `FBDRV_INLINE`
-   (unrolled `movem.l` load + predec store, 12 longwords/48 B per iter),
-   unconditionally every VBL. A0 (audio cursor) and A7 (SP) are kept out
-   of the MOVEM list. Pure 68000, same code on ST/STE/MegaSTE/TT/Falcon.
-   Because the chunks are reversed it copies the **image bottom-up** over
-   most of the frame — so the RP writes rows bottom-up too, starting at
-   the ack, and stays ahead of it (~5 µs/row against the m68k's ~88).
+2. **RP writes ST planar data straight into the cart FB** at `$FAA000`
+   (`update_display()` in `zxemu.c`, through `fb_row()` /
+   `fb_row_group()` in `fb.h`). It is the 256×192 picture and nothing
+   else, 24,576 bytes, stored in the order the m68k's predec stores want
+   it: bottom row first, and within a row bytes 80-127, then 32-79, then
+   0-31. The two `fb.h` helpers are the only code that knows. There is no
+   RP-side chunky buffer or planar scratch copy (the template's
+   `fb_chunked_buffer` + `fb_planar_scratch` + dual-core c2p were
+   removed: 96 KB of RAM, see the RAM budget).
+3. **m68k blits cart FB → ST screen** in `userfw.s` via `FBDRV_INLINE`,
+   unconditionally every VBL: per row two 12-longword `movem.l` pairs and
+   one of 8, then `lea -32(a5),a5` over the border; 111,360 cycles. A0
+   (audio cursor) and A7 (SP) are kept out of the MOVEM list. Pure 68000,
+   same code on ST/STE/MegaSTE/TT/Falcon. It copies the **picture
+   bottom-up** — so the RP writes rows bottom-up too, starting at the
+   ack, and stays ahead of it.
 4. **m68k flips video base** between `$70000`/`$78000` each frame
-   (page-flip, tear-free).
+   (page-flip, tear-free), then gives the ack.
+5. **m68k draws the border**, after the ack, if the page's own border is
+   not the colour the RP published at `CART_BORDER_OFFSET` (`$FA4522`):
+   `ufw_border`, ~19,000 cycles. Each page remembers its colour in its
+   tail (`UFW_BORDER_OFF`), as a change has to reach both. The colour is
+   read *before* the flip, so it belongs to the picture just copied. It
+   comes after the flip and the ack so that a border that changes every
+   frame delays neither.
+
+**A plain ST has no time to spare.** A frame is 160,256 CPU cycles. Copying
+the whole 320×200 with the beeper's Timer-B running ended at ~159,400 and
+missed the odd VBL. The picture-only copy ends at ~126,000, and that
+margin is what an Xpad driver runs in (see "Xpad"). Measure the ack's
+cycle before adding anything to the VBL loop.
+
+**The wait for the VBL is by flag** (`UFW_VBL_FLAG`): set to -1 at the
+page flip, cleared by `userfw_vbl`, and tested at IPL 7 before a `stop
+#$2300`, so a VBL between the test and the `stop` isn't missed. Arming it
+at the flip and nowhere else is what makes a late frame safe: if the
+border runs past the VBL the page is on show already and the loop goes
+straight on, and if the *flip* came late the loop waits for the next VBL
+rather than draw on the visible page.
+
+### Boot, and starting from the desktop
+
+`main.s` has two ways in, both of which end up in `userfw`:
+
+- **`CA_INIT`, at boot, before the AUTO folder.** Prints the banner
+  (`version.inc`) and "Hold SHIFT for the desktop", then starts. Either
+  Shift held → returns to TOS, before the resolution is touched.
+- **`CA_RUN` (`cart_run`), from the desktop**: `MDSPECCY.TOS` on the
+  cartridge's drive, the lower-case `c`. This is the only way to meet an
+  Xpad driver, which is an AUTO-folder program. It runs as a GEMDOS
+  process, so it takes only memory that is its own: `$6F000-$7FFFF` (4
+  KB of stack, then the two pages) must be inside its TPA or, on a 512
+  KB machine, TOS's own screen; otherwise it says so and ends. It
+  refuses a mono monitor and less than 512 KB, and on the menu's exit
+  puts back the resolution (the Falcon's mode too), the first 16 colours
+  and the mouse, and ends with `Pterm0` (a plain `rts` would return to
+  address 0).
+
+**All of userfw's state is in the tails of the two screen pages**, 768
+unused bytes after each 32,000 (`$77D00`/`$7FD00`: 512 B of DMA sound,
+then the `UFW_*` variables, at `$77F00-$77FFF` in page A). The vectors and
+MFP registers to restore on exit, `UFW_SAVE`, used to sit in the 32 bytes
+under TOS's screen; on a 512 KB machine that is `$77FE0`, on top of other
+variables, and the exit hung. Don't keep state relative to TOS's screen.
 
 ### IKBD pipeline (keyboard + ESC exit + joystick)
 
 `userfw.s` owns the ST IKBD ACIA end-to-end:
 
 1. m68k stubs HBL/Timer-A/C/D to a 1-instruction `rte`; Timer-B is owned
-   by audio. **The ACIA IRQ ($118) gets a real handler** (`userfw_acia_irq`)
-   and the ACIA MFP interrupt (IERB bit 6) is enabled.
+   by audio (and Timer-C stays TOS's when an Xpad driver is loaded).
+   **The ACIA IRQ ($118) gets a real handler** (`userfw_acia_irq`) and
+   the ACIA MFP interrupt (IERB bit 6) is enabled.
 2. IKBD ingest is **interrupt-driven**: on each ACIA RX IRQ the handler
    reads the byte and forwards it via a cart read at `IKBD_WINDOW_BASE +
    byte` (`$FB8200..$FB82FF`). Reading on interrupt (rather than the old
@@ -270,10 +344,18 @@ Two back-ends, both compiled into `userfw.s`, chosen at boot from the
     A fixed 500 runs the buffer dry about every 350 frames and replays
     one — the ~7-second crackle. Validated offline: converges and stays
     dry-free for chip rates 498.5–503.2.
-- **YM fallback** (plain ST / early TOS) — RP fills the 1 KB cart buffer
-  at `$FA4100` with (vA, vB) volume pairs; m68k Timer-B (`/4`, TBDR=110
-  → ~5,585 Hz, ~112 fires/PAL VBL) writes both YM volume regs per fire.
-  `userfw_vbl` resets the A0 read cursor to the buffer base every VBL.
+- **YM fallback** (plain ST / early TOS) — (vA, vB) volume pairs, played
+  in place from the cart by m68k Timer-B (`/4`, TBDR=110 → ~5,585 Hz,
+  ~112 fires/PAL VBL), which writes both YM volume regs per fire through
+  the cursor in A0. Because they are played for the whole VBL there are
+  **two banks**, `$FA4100` and `$FA4300`: `userfw_vbl` moves the cursor to
+  the other bank and says which one it is on with a cart read
+  (`YMTICK_BANK0/1`, `$FB9C00`/`$FB9E00`), and the RP refills the one that
+  is *not* playing. With a single buffer the refill, which followed the
+  ack, overwrote samples still to be played. After a bank's last sample
+  the RP writes it again with bit 7 set (which the YM ignores): a VBL a
+  sample late holds the level, and `userfw_timerb_xpad` looks for it (see
+  "Xpad").
 
 The m68k reports the detected capability every VBL via a cart read at
 `SNDCAP_WINDOW_BASE + UFW_SNDCAP` (`$FB8600..3`: bit 0 DMA sound, bit 1
@@ -291,24 +373,25 @@ onto the requested count.
 **The refill runs on a 1 ms timer on Core 1, not the main loop**
 (`audio_start_vbl_timer(1)` in `emul.c`; a Core 1 alarm pool binds the
 IRQ there). The handler peeks the ROM3 ring non-destructively
-(`commemul_scan`, its own cursor, so it steals nothing from the IKBD
-demux) for the m68k's end-of-blit ack at `$FB8400` and fills right
-after it — after the m68k copied the previous buffer, before it copies
-the next, so it can never tear under the copy. This decouples audio
-from frame rate: the m68k drains its buffer every 20 ms whatever an
-emulated frame costs, and when the main loop ran slower than the VBL it
-skipped fills and the m68k replayed a stale buffer (the distortion).
-Nothing on the emulator path calls `audio_render_frame()` any more.
-md-doom measured the same timer on **Core 0** stalling its renderer for
-100–200 ms every second or two (mechanism never identified), so keep it
-on Core 1. Safe here because md-speccy's only flash write is at boot,
-before the timer starts.
-`FORCE_NO_DMA=1` (m68k build flag) exercises the YM path on DMA
-hardware. **The MFP auto-EOI flip is deliberately common code before the
-audio branch** — unlike md-mjpeg (polled ACIA), our interrupt-driven
-IKBD handler needs auto-EOI in both modes; putting it in the YM-only
-block would wedge the keyboard on STE machines. MD/Speccy installs its
-own fill callback (`audio_set_fill_callback`) — see port section.
+(`commemul_scan`, its own cursors, so it steals nothing from the IKBD
+demux). With DMA sound it waits for the m68k's end-of-blit ack at
+`$FB8400` and fills right after it — after the m68k copied the previous
+buffer, before it copies the next, so it can never tear under the copy.
+In YM mode it waits for the bank ticks and fills the other bank. This
+decouples audio from frame rate: the m68k drains its buffer every 20 ms
+whatever an emulated frame costs, and when the main loop ran slower than
+the VBL it skipped fills and the m68k replayed a stale buffer (the
+distortion). Nothing on the emulator path calls `audio_render_frame()`
+any more. md-doom measured the same timer on **Core 0** stalling its
+renderer for 100–200 ms every second or two (mechanism never
+identified), so keep it on Core 1. Safe here because md-speccy's only
+flash write is at boot, before the timer starts. `FORCE_NO_DMA=1` (m68k
+build flag) exercises the YM path on DMA hardware. **The MFP auto-EOI
+flip is deliberately common code before the audio branch** — unlike
+md-mjpeg (polled ACIA), our interrupt-driven IKBD handler needs auto-EOI
+in both modes; putting it in the YM-only block would wedge the keyboard
+on STE machines. MD/Speccy installs its own fill callback
+(`audio_set_fill_callback`) — see port section.
 
 ### Shared 64 KB cartridge region
 
@@ -316,23 +399,36 @@ The ST sees `$FA0000`–`$FAFFFF` (mirrored RP-side at `0x20030000`). The
 single source of truth for cross-target layout — reference named offsets
 from `rp/src/include/cart_shared.h` / `target/atarist/src/main.s`, never
 hard-code. Key offsets: cartridge image (16 KB), `CMD_MAGIC_SENTINEL`
-(`$FA4000`), `AUDIO_BUFFER` (`$FA4100`, 1 KB), `APP_FREE` (`$FA4500`),
-`FRAMEBUFFER` (`$FA8300`, 32000 B).
+(`$FA4000`), `AUDIO_BUFFER` (`$FA4100`, 1 KB), the AY block (`$FA4500`),
+`SPEAKER` (`$FA4520`), `BORDER` (`$FA4522`), the RP-only `.cart_app_free`
+buffers (`$FA4800-$FA9FFF`), `FRAMEBUFFER` (`$FAA000`, 24,576 B).
+
+The m68k talks back with reads in the ROM3 window, a 512-byte window per
+kind of report and the value in the address's low bits:
+
+| Window | Report |
+| --- | --- |
+| `$FB8200` | IKBD byte |
+| `$FB8400` | end-of-blit ack |
+| `$FB8600` | SNDCAP: DMA sound, TT |
+| `$FB8800` / `$FB8A00` | Xpad pad 0, high / low byte |
+| `$FB8C00` | DMA buffer length |
+| `$FB9C00` / `$FB9E00` | YM bank 0 / 1 now playing |
 
 ### RP2040 side (`rp/src/`)
 
 - `main.c` — clock/voltage + config init, then `emul_start()`. Don't add
   features here.
-- `emul.c` — **boot path + main loop, rewritten for MD/Speccy.** Brings up
-  romemul / commemul / fb / palette / audio / SD, calls `zxemu_init()`,
-  installs `zxemu_audio_fill`, then loops: `fb_pump_rom3()`,
-  `ikbd_pump()`, drain keys → `zxemu_handle_key()`,
-  `zxemu_render_frame()`, `audio_render_frame()`. (The template's demo
-  dispatcher was removed.)
+- `emul.c` — **boot path + main loop, rewritten for MD/Speccy.** Brings
+  up romemul / commemul / fb / palette / audio / SD, calls
+  `zxemu_init()`, installs `zxemu_audio_fill`, then loops:
+  `fb_pump_rom3()`, `ikbd_pump()`, drain keys → `zxemu_handle_key()`,
+  `zxemu_render_frame()`. (The template's demo dispatcher was removed.)
 - `fb.c` / `fb.h` — the cart framebuffer (`fb_screen`), the VBL
-  frame-sync (`fb_wait_vbl()`, `fb_pump_rom3()`) and the `fb_cursor_t`
-  writer for the reversed-chunk layout. The template's chunky buffer,
-  c2p, blit/font primitives and boot demo frame were removed.
+  frame-sync (`fb_wait_vbl()`, `fb_pump_rom3()`) and `fb_row()` /
+  `fb_row_group()`, which know the reversed layout. The template's
+  chunky buffer, c2p, blit/font primitives and boot demo frame were
+  removed.
 - `fb_core1.c` — the Core 1 job worker (`fb_core1_dispatch`/`_wait`),
   launched by `fb_init()`. Its only client now is `audio.c`, which
   starts its refill timer on Core 1 through it.
@@ -343,6 +439,8 @@ hard-code. Key offsets: cartridge image (16 KB), `CMD_MAGIC_SENTINEL`
   peeks non-destructively with a caller-owned cursor, which is how the
   audio refill interrupt watches for the VBL ack without stealing
   samples from the IKBD demux.
+- `xpadin.c` / `xpadin.h` — puts the two halves of the m68k's gamepad
+  report back together; `xpadin_get()` (see "Xpad").
 - `ikbd.c` / `ikbd.h` — IKBD ingest + demux; `ikbd_pop_key`. Gained a
   gated joystick packet parser + `ikbd_get_joystick()` for the port.
 - `romemul.*`, `sdcard.c`, `hw_config.c`, `gconfig.c`, `aconfig.c`,
@@ -381,10 +479,14 @@ runs the job worker and the audio refill timer.**
 - `rp/src/zx/` — **vendored emulator core**, kept close to upstream
   (MIT/zlib): `z80.h`, `zx.h`, `mem.h`, `kbd.h`, `chips_common.h`,
   `clk.h`, `zx-roms.h`. Modifications are marked `MODIFIED (md-speccy)`.
+  `z80_steps.h` is ours: the decoder's 1,517 steps in order, for
+  `z80_run()`'s jump table.
 - `rp/src/zx/device_config.h` — replaces zx2040's per-board header. The
   button/keymap indirection was dropped (input is applied directly to the
   emulator in `zxemu.c`), so this now only carries `SPEAKER_PIN` and the
   `st77_*` display metrics the core and UI still reference.
+- `lib/xpad` — submodule, the Xpad standard: `src/xpad.h` for the RP side,
+  `src/xpad.inc` for the m68k's.
 - `rp/src/zx/zx_config.h` — input-gate `#ifndef` fallbacks.
 - `rp/src/zx/builtin_game.h`, `rp/src/zx/builtin_pongwars.h` — generated
   by `tools/z80_to_header.py`: the embedded `.z80` snapshots, seeded into
@@ -403,8 +505,8 @@ runs the job worker and the audio refill timer.**
 
 | zx2040 | Replaced with |
 | --- | --- |
-| ST77xx display driver | `fb_wait_vbl()`, then `update_display()` decodes 256×192 VRAM straight into the ST-planar cart FB at (32,4) |
-| GPIO buttons | `zxemu_handle_key()` applies ST keys directly via `zx_key_down/up`; the cursor cluster + ST joystick drive `zx_joystick()` (Kempston) |
+| ST77xx display driver | `fb_wait_vbl()`, then `update_display()` decodes 256×192 VRAM straight into the ST-planar cart FB |
+| GPIO buttons | `zxemu_handle_key()` applies ST keys directly via `zx_key_down/up`; the cursor cluster, ST joystick and Xpad gamepad drive `zx_joystick()` (Kempston) |
 | PWM beeper on Core 1 | `zxemu_audio_fill` → STE DMA PCM or YM, refilled from a Core 1 timer |
 | flash game blob | FatFs enum of `/speccy`, `.z80` via `zx_load_z80`, `.sna` via `zx_load_sna` (both stream from the file) |
 
@@ -449,8 +551,8 @@ runs right after `fb_wait_vbl()` and writes the ST-planar cart FB
 directly. It is **dirty-row incremental**: the `mem.h` write hooks
 maintain a per-row bitmap (`EMU.dirty_vram`, one bit per scanline;
 attribute writes mark all 8 covered rows) and only flagged rows are
-re-decoded; the border is repainted only when the border colour changes
-(`EMU.last_update_border_color`, `0xff` = forced). The cart FB keeps the
+re-decoded; the border is not in the cart FB, only its colour is
+published, every frame, for the m68k to draw. The cart FB keeps the
 previous frame between calls, which is what makes skipping clean rows
 correct. **Anything that touches VRAM behind the hooks must call
 `vram_force_dirty()` first** — current callers: the FLASH blink toggle,
@@ -466,21 +568,20 @@ screen can be written through `$C000`, and bank 7 can be the screen.
 `$7FFD` bit 3), which updates `vram_base` and forces a full repaint.
 
 Per row (bottom-up — see the framebuffer pipeline) it reads the Spectrum
-bitmap byte at `((py&0xC0)<<5)|((py&0x07)<<8)|((py&0x38)<<2)|(px>>3)` and
-attribute at `0x1800+((py>>3)<<5)+(px>>3)`, applies BRIGHT
+bitmap byte at `((py&0xC0)<<5)|((py&0x07)<<8)|((py&0x38)<<2)|(px>>3)`
+and attribute at `0x1800+((py>>3)<<5)+(px>>3)`, applies BRIGHT
 (`(attr&0x40)>>3` → +8) and FLASH (swap ink/paper on blink phase), and
 writes each pair of cells as one 16-pixel ST group (two 32-bit stores).
 Per pair of planes a cell is `paper ^ ((ink ^ paper) & bits)` over the
 byte-lane masks in `zx_plane_lanes[4]` (lanes 0/2 = right cell, << 8 =
-left cell). Validated offline: byte-identical cart-FB contents to the old
-chunky decode → c2p → chunk-reversed publish (mirrored in C from the
-asm) over 2,000 random frames of game writes, border/FLASH/overlay
-changes, from three different starting cart contents. A full repaint is
-~106 Thumb instructions per cell pair (register-starved on M0+), so
-~1 ms at 400 MHz; the About pop-over's `dsp` figure reports the mean and
-worst decode per second. The 16 ZX colours are pushed to the ST shifter
-palette in `zx_set_palette()` (`zxpalette` is `0x00BBGGRR` →
-`PALETTE_RGB` 3-bit channels).
+left cell). Validated in EmuMD: 1,187 consecutive ST pages, on an STE
+and on a plain ST, against an independent per-pixel decoder of the
+Spectrum's memory, through picture, border, FLASH and overlay changes. A
+full repaint is ~106 Thumb instructions per cell pair (register-starved
+on M0+), so ~1 ms at 400 MHz; the About pop-over's `dsp` figure reports
+the mean and worst decode per second. The 16 ZX colours are pushed to
+the ST shifter palette in `zx_set_palette()` (`zxpalette` is
+`0x00BBGGRR` → `PALETTE_RGB` 3-bit channels).
 
 ### Input (direct ST→Spectrum mapping — replaced the keymap system)
 
@@ -517,7 +618,7 @@ event straight to the emulator:
   change).
 
 `zxemu_render_frame()` composes the Kempston mask each frame as
-`zx_cursor_kempston | (physical ST joystick)` and calls
+`zx_cursor_kempston | (physical ST joystick) | (Xpad gamepad)` and calls
 `zx_joystick(&EMU.zx, mask)` (Kempston → `joy_joymask`, OR'd with
 `kbd_joymask` by the ULA). The physical joystick is ignored for ~10 ticks
 after the menu closes so the fire that picked a game doesn't leak into
@@ -541,6 +642,58 @@ bytes, shredding the multi-byte packets — the interrupt handler reads
 every byte the instant it arrives, so the framing holds. Works on
 hardware (keyboard + joystick together). If the byte loss ever regresses,
 the symptom is stuck/phantom directions.
+
+### Xpad (gamepads)
+
+[Xpad](https://github.com/neilrackett/atarist-xpad) is a standard for
+modern gamepads on the ST: a driver ("provider", e.g. COMpad for a pad
+bridged over the serial port) publishes a block in ST RAM and an `XPAD`
+cookie that points at it, and we are a consumer. The rules for consumers
+are in `lib/xpad/.claude/skills/xpad/SKILL.md` and `lib/xpad/docs/`; read
+them before changing this. A driver is an AUTO-folder program, so there
+only is one when we are started from the desktop.
+
+- **Finding it** — once, at `userfw`'s start: cookie, magic, major
+  version, and that the pad area fits in the block. The addresses of pad
+  0 in both buffers are worked out then, so the VBL path has no multiply.
+- **Reading it** — once a VBL, after the copy, with the standard's
+  `seq`/`active` recheck, then two cart reads: the high byte of the button
+  mask, then the low one, on which `xpadin.c` commits the pair. An empty
+  slot is not reported, and after 250 ms without a report `xpadin_get()`
+  says there is no pad, which lets go of everything it held.
+- **Buttons** (`zxemu_render_frame`) — d-pad (drivers fold the left stick
+  into it) = Kempston, any face button = fire, Start = Enter, Select or
+  Guide = the menu. In the menu, Start or a face button selects, except
+  East, which backs out.
+
+**The driver has to keep running while userfw owns the machine**, which is
+most of the work, and all of it is on only when one was found:
+
+- TOS's serial interrupts stay enabled (COMpad reads through TOS's AUX
+  buffer), and so does Timer-C, whose handler calls `etv_timer`, where
+  drivers hang their tick. `userfw_timer_c` runs TOS's handler at IPL 5,
+  not the MFP's 6, so that the keyboard and the sound can interrupt it
+  (the VBL can't). TOS's key click and repeat, which that handler does,
+  are switched off (`_conterm`) and put back on exit.
+- COMpad runs at IPL 5 for much longer than a sample, so on a plain ST the
+  VBL interrupt that changes the beeper's bank can come up to 16 samples
+  late. `userfw_timerb_xpad` therefore changes bank itself at the RP's
+  end-of-bank mark and says so in `UFW_YM_EARLY`, and `userfw_vbl` then
+  leaves the bank alone.
+- That handler keeps its cursor in **USP**, not A0, which TOS's and the
+  driver's code use as they please. USP is saved at the start and put back
+  on exit; in memory the cursor cost 40 more cycles a sample.
+
+Measured in EmuMD, the ack's cycle in the 160,256-cycle frame: a plain
+ST with COMpad at rest ~133,000 or less, with the stick always moving
+~148,000 (one VBL lost in 800). **The limit**: with the stick always
+moving *and* a new border colour nearly every frame, a plain ST loses
+about one frame in ten. An STE loses none.
+
+A pad whose adapter stops talking, as opposed to reporting it gone, keeps
+its last state: that is COMpad's documented behaviour, not ours.
+`XPAD_ENABLE=0` (`userfw.s`) compiles all of it out, to rule it out on
+hardware; `FORCE_NO_DMA=1` tests the plain ST's sound path on an STE.
 
 ### About pop-over
 
@@ -606,13 +759,15 @@ the top of the next VBL, at IPL 7 (~100 µs; ~10 µs when idle). On the way:
 **Who owns the YM.** On a DMA (STE) machine the beeper is DMA sound, so
 the YM is the AY's and both play together; ACTIVE going low just zeroes
 the three volumes. On a plain ST the beeper *is* the YM, as a DAC driven
-by Timer-B, whose handler relies on reg 8 staying latched between fires.
-So when ACTIVE rises the m68k masks Timer-B (IMRA bit 0) — the beeper
-goes quiet while the AY plays — and when it falls it restores the
-boot-time DAC setup (mixer `$FC`, R0-R3 = 0, ch C/B/A volumes 0, **reg 8
-latched last**) before unmasking. ACTIVE is held for 50 frames after the
-AY was last audible so music rests don't flip the YM back and forth.
-The exit to GEM silences the YM (mixer `$FF`, volumes 0).
+by Timer-B, whose handler relies on reg 8 staying latched between fires
+(`userfw_timerb_xpad` latches it itself, in case TOS or the driver used
+the YM in between). So when ACTIVE rises the m68k masks Timer-B (IMRA
+bit 0) — the beeper goes quiet while the AY plays — and when it falls it
+restores the boot-time DAC setup (mixer `$FC`, R0-R3 = 0, ch C/B/A
+volumes 0, **reg 8 latched last**) before unmasking. ACTIVE is held for
+50 frames after the AY was last audible so music rests don't flip the YM
+back and forth. The exit to GEM silences the YM (mixer `$FF`, volumes
+0).
 
 Limits: registers move once per frame — music drivers update once per
 interrupt, but sample playback through the AY volume registers (and
@@ -704,10 +859,10 @@ file any more — input is the direct mapping described above.)
 ### RAM budget — CRITICAL, read before adding statics
 
 The 128 KB of Spectrum RAM (`zx_t.ram[8][0x4000]`, all eight banks,
-resident) is irreducible, and the 22 KB Z80 decoder is pinned into RAM as
-well. `.bss`+heap must not cross `0x20030000`. It fits because the
-framebuffer pipeline stopped using RP RAM (no chunky buffer, no planar
-scratch: 96 KB).
+resident) is irreducible, and the Z80 decoder is pinned into RAM as well
+(20 KB, plus a 3 KB jump table). `.bss`+heap must not cross
+`0x20030000`. It fits because the framebuffer pipeline stopped using RP
+RAM (no chunky buffer, no planar scratch: 96 KB).
 
 **The heap floor is ~9.5 KB — an overflow here does NOT fail the link.**
 The boot-time settings library mallocs a **4 KB buffer each for gconfig
@@ -722,7 +877,7 @@ If a boot-time malloc fails, `gconfig_init`/`aconfig_init` fail and
 `main.c` **jumps to Booster** — the symptom is "app launches then lands
 straight back in Booster", which looks like a crash but is a deliberate
 bail. Check heap after every RAM change: `0x20030000 - __bss_end__` in
-the `.map` (currently 25,260 B release / 24,948 B debug).
+the `.map` (currently 27,596 B release / 27,284 B debug).
 
 **Byte arithmetic is not enough**: newlib's full malloc grows the heap
 in **page-rounded (4 KB) sbrk steps**, so without countermeasures a
@@ -744,25 +899,27 @@ fit were:
    copy) replaced with a `const uint8_t* rom0` pointer into the flash
    array. `MODIFIED (md-speccy)`.
 3. **ROM3 ring 32 KB→4 KB→2 KB** — `commemul.c COMM_RING_BITS` 15→12→11.
-4. **The cartridge-region hole** — the shared 64 KB region has 15,872
+4. **The cartridge-region hole** — the shared 64 KB region has 23,296
    unused bytes between `CART_APP_FREE_OFFSET` (`$4500`) and
-   `CART_FRAMEBUFFER_OFFSET` (`$8300`) — verified unused: the m68k
-   defines `APP_FREE_ADDR` but never references it, and every RP-side
-   cart writer stays outside it. It is ordinary SRAM, so `memmap_rp.ld`
-   maps a `CART_APP_FREE` region over it and a `.cart_app_free` output
-   section parks `commRing` (1 KB), `GamesTable` (2.25 KB),
-   `s_vram_save` (6.75 KB), the `zx_t` audio ring (1 KB, now a pointer —
-   `MODIFIED` in `zx.h`), both `mem.h` dummy pages (2 KB, `MODIFIED`)
-   and the snapshot load buffer (512 B) there — **~13 KB reclaimed from
-   `RAM`**, ~1.25 KB still free. Tag a buffer into it with
-   `__attribute__((section(".cart_app_free.<name>")))`.
-   Constraints: the section is `NOLOAD`, so nothing there is zero-inited
-   by the CRT — only park buffers first touched **after** `emul_start()`
-   wipes the region (`ERASE_FIRMWARE_IN_RAM()`), and never anything a
-   pre-`main` consumer (newlib, settings, stdio) relies on being zeroed.
-   The DMA ring must come first: an output section inherits its widest
-   input alignment, so a naturally-aligned buffer placed later drags the
-   whole block up and wastes a full alignment unit. The region starts at
+   `CART_FRAMEBUFFER_OFFSET` (`$A000`), but for the 36 the AY block,
+   speaker and border words take at its start — verified unused: the
+   m68k defines `APP_FREE_ADDR` but never references it, and every
+   RP-side cart writer stays outside it. It is ordinary SRAM, so
+   `memmap_rp.ld` maps a `CART_APP_FREE` region over it and a
+   `.cart_app_free` output section parks `commRing` (1 KB), `GamesTable`
+   (2.25 KB), `s_vram_save` (6.75 KB), the `zx_t` audio ring (1 KB, now
+   a pointer — `MODIFIED` in `zx.h`), both `mem.h` dummy pages (2 KB,
+   `MODIFIED`) and the snapshot load buffer (512 B) there — **~13 KB
+   reclaimed from `RAM`**, 8.5 KB still free (the picture-only
+   framebuffer added 7.25 KB). Tag a buffer into it with
+   `__attribute__((section(".cart_app_free.<name>")))`. Constraints: the
+   section is `NOLOAD`, so nothing there is zero-inited by the CRT —
+   only park buffers first touched **after** `emul_start()` wipes the
+   region (`ERASE_FIRMWARE_IN_RAM()`), and never anything a pre-`main`
+   consumer (newlib, settings, stdio) relies on being zeroed. The DMA
+   ring must come first: an output section inherits its widest input
+   alignment, so a naturally-aligned buffer placed later drags the whole
+   block up and wastes a full alignment unit. The region starts at
    `$4800`, not `$4500`, for the same reason. Overflow is caught at link
    time by the region length.
 5. **ROM3 ring 4 KB→1 KB** (on top of reclaim 3) and
@@ -776,6 +933,9 @@ fit were:
    directly; snapshot loading, which borrowed the chunky buffer, now
    streams. Heap window 10,772 → 107,616 B (release). The same move is
    what freed md-xt's RAM for its page cache.
+8. **`const` settings tables** (`defaultEntries` in `gconfig.c` /
+   `aconfig.c`, in `.data` RAM until then) and **one memory layer** instead
+   of four in `mem.h`, as only layer 0 is ever mapped.
 
 Diagnose overflow with the linker `.map` (`rp/build-*/rp.elf.map`), not
 by estimating: `--gc-sections` drops unused statics, and non-`const`
@@ -800,7 +960,7 @@ scanline 256 and ran on to the second: two emulated frames of work per
 displayed frame, i.e. 4.70 M ticks/s needed for full speed instead of
 2.35 M. That suited zx2040's SPI panel, which redrew far below 50 Hz.
 Don't reintroduce a fixed µs figure here. Validated offline by mirroring
-the `zx_exec` loop and `_zx_tick`'s raster logic over `scanline_period`
+the `zx_exec` loop and its raster logic over `scanline_period`
 10..500.
 
 ### Speed
@@ -827,7 +987,8 @@ release build on hardware reports its own speed; debug builds also
 include the pop-over's own compositing cost, so they read slightly below
 the in-play rate.
 
-What was tried, and what the hardware measurements showed:
+What was tried, and what the hardware measurements showed (1-3 are from
+when the core was still `z80_tick()`, one tick a call):
 
 1. **`z80_tick` out of XIP — done, and it bought nothing** (39.5 →
    40.3 ms measured). The hot flash set was effectively cached all
@@ -852,10 +1013,28 @@ What was tried, and what the hardware measurements showed:
    step-down ladder is in `constants.h`; remember /2 flash is only safe
    at 225 MHz.
 
-Expected combined effect: 40.3 ms × ~0.85 (O2) ÷ 1.78 (clock) ≈ 19 ms —
-right at the 20 ms budget. If it lands short, the remaining ideas are
-per-game `scan-p` tuning (fewer emulated ticks/frame) and shaving
-`update_display`.
+   Expected effect of 2 and 3 together: 40.3 ms × ~0.85 (O2) ÷ 1.78
+   (clock) ≈ 19 ms, right at the 20 ms budget.
+4. **Batched execution** — `z80_tick()` is now `z80_run()`, which runs
+   many ticks a call with their memory accesses inline, returning early
+   only for a port access. `zx_exec()` works out how far it may run: up to
+   the next beeper sample (every 16th tick), end of scanline or requested
+   end, and one tick at a time while INT is asserted. The CPU pins went
+   from 64 to 32 bits, and the step dispatch from a `switch`, which GCC
+   compiled to a tree of compares before several tables, to one table of
+   16-bit offsets (`z80_steps.h`, which has to list every step in order).
+   **Simulated, not yet measured on hardware**: the release ELF in a
+   Cortex-M0+ cycle simulator went from 18.3-21.2 ms a frame to 7.7-10.3
+   over 11 games, worst frame 12.2; over 60 random TOSEC games the worst
+   frame went from 25.0 to 12.9. The simulator has the flash cache but
+   not the two cores and the cartridge DMA competing for SRAM, so expect
+   somewhat more in the About box.
+
+A change to the core must not change the machine: compare it with the
+old core on the host, pictures and machine state, over real games and
+over random code (48,000 trials were run for the batched core). If more
+speed is ever needed: per-game `scan-p` tuning (fewer emulated
+ticks/frame).
 
 ---
 
@@ -877,7 +1056,9 @@ per-game `scan-p` tuning (fewer emulated ticks/frame) and shaving
 | Symptom | Fix |
 | --- | --- |
 | `region RAM overflowed by N bytes` | See **RAM budget** above; check the `.map` for a non-`const` array in `.data` or a big new `.bss`. |
-| ST shows garbage but input/logic seems fine | Stale `target_firmware.h` — the m68k build failed silently. Confirm `target/atarist/dist/BOOT.BIN` timestamp matches the rest of `dist/`. |
+| ST shows garbage but input/logic seems fine | The two sides disagree about the shared region: `target_firmware.h` is older than `cart_shared.h`. Build with `make build`, not RP-only. |
+| `ERROR: .../xpad.inc missing` | `git submodule update --init lib/xpad`. |
+| The gamepad does nothing | Start from the desktop (Shift at boot, then `MDSPECCY.TOS`): at boot no driver is loaded yet. |
 | `the input device is not a TTY` (stcmd) | Export `STCMD_NO_TTY=1` before invoking `stcmd` from a non-TTY context. |
 | `arm-none-eabi-gcc not found` | Point `PICO_TOOLCHAIN_PATH` at the toolchain `bin` dir. |
 | `ERROR: cartridge code is N bytes; limit is 16384` | m68k cart grew past 16 KB. Trim `main.s` / `userfw.s` or move data into the shared region. |
@@ -887,9 +1068,10 @@ per-game `scan-p` tuning (fewer emulated ticks/frame) and shaving
 
 ## Editing guardrails
 
-- **Never modify** `pico-sdk/`, `pico-extras/`, `fatfs-sdk/`, `emu/emumd/` — pinned
-  submodules, re-pinned every build. Change FatFs config in
-  `rp/src/ff/ffconf.h` (project override wins via `BEFORE PRIVATE`).
+- **Never modify** `pico-sdk/`, `pico-extras/`, `fatfs-sdk/`,
+  `emu/emumd/`, `lib/xpad/` — pinned submodules, re-pinned every build.
+  Change FatFs config in `rp/src/ff/ffconf.h` (project override wins via
+  `BEFORE PRIVATE`).
 - Don't add features to `main.c` — start in `emul.c` / `zxemu.c`.
 - Keep vendored `rp/src/zx/*` close to upstream; mark any change
   `MODIFIED (md-speccy)` and preserve the original licence header. New files

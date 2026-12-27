@@ -11,23 +11,27 @@
 ;      dispatch and adds latency / jitter.
 ;   2. Copy the RP-published palette to the shifter. There is no
 ;      dirty-frame skip: the blit below runs every VBL.
-;   3. Copy the 32 KB cart framebuffer ($FA8300) into the hidden
-;      ST screen page selected by A4. The copy is a pure 68000 CPU
-;      MOVEM burst expanded inline via FBDRV_INLINE -- same code on
-;      plain ST / STE / MegaSTE / TT / Falcon (no _MCH cookie
-;      dispatch, no STE blitter path).
+;   3. Copy the cart framebuffer ($FAA000), the 256x192 picture, into
+;      the middle of the hidden ST screen page (UFW_SCREEN_PAGE). The
+;      copy is a pure 68000 CPU MOVEM burst expanded inline via
+;      FBDRV_INLINE -- same code on plain ST / STE / MegaSTE / TT /
+;      Falcon (no _MCH cookie dispatch, no STE blitter path).
 ;   4. Flip the video base to the screen we just wrote.
-;   5. Toggle A4 between SCREEN_A and SCREEN_B for the next frame.
-;   6. Poll CMD_MAGIC_SENTINEL_ADDR ($FA4000). The RP-side IKBD demux
+;   5. Toggle UFW_SCREEN_PAGE between SCREEN_A and SCREEN_B for the
+;      next frame, and tell the RP the framebuffer is free.
+;   6. Fill the border round the picture just written, if that page's is
+;      not the Spectrum's border colour already (ufw_border).
+;   7. Poll CMD_MAGIC_SENTINEL_ADDR ($FA4000). The RP-side IKBD demux
 ;      writes CMD_BOOT_GEM there when it decodes an ESC press. On
 ;      match, restore vectors / MFP / VBL / screen base and rts back
 ;      to the cartridge dispatcher.
 ;
 ; IRQ ownership: TOS's HBL ($68), Timer-A/B/C/D
 ; ($134/$120/$114/$110), and ACIA ($118) handlers are stubbed to
-; single-rte dummies and their MFP IERA/IERB bits are cleared so no
-; MFP source can fire. Only the custom VBL handler at $70 stays
-; active.
+; single-rte dummies and their MFP IERA/IERB bits are cleared, then our
+; own go in: the VBL ($70), the ACIA, and Timer-A or Timer-B for sound.
+; An Xpad driver is the exception: TOS's Timer-C and serial interrupts
+; stay on for it (.no_provider).
 ;
 ; IKBD bytes are forwarded interrupt-driven by userfw_acia_irq: on each
 ; ACIA RX interrupt it reads the byte and emits it via a cart-bus read
@@ -66,20 +70,11 @@ BLIT_MARK_DONE        equ $070               ; green: FBDRV_INLINE returned
 ; 1 when measuring.
 FBDRV_DEBUG_MARKS     equ 0
 
-; Scratch word in TOS's _dskbufp ($4C6..$4C9). userfw does no disk
-; I/O, so the slot is fair game while userfw owns the machine.
-; .vbl_loop arms this to -1 then `stop`s; userfw_vbl clears it. The
-; m68k re-stops on any non-VBL IRQ (Timer-B etc.) and only exits the
-; wait when the VBL handler has cleared the flag.
-UFW_VBL_FLAG          equ $4C6               ; word: cleared by userfw_vbl, polled after each `stop`
-
-; Per-VBL state area at the end of SCREEN_A's 32 KB allocation.
-; Used by FBDRV_INLINE to spill A7 (SP) around the MOVEM-burst that
-; includes A7 in its register list; the current-page pointer
-; UFW_SCREEN_PAGE and the saved TOS VBL vector / Physbase result
-; also live here. 16 bytes used; SCREEN_A's tail at $77D00 has 768
-; bytes available (shifter only reads 200*160 = 32000 B of each
-; screen page, allocation is 32 KB).
+; Our state, all of it at the end of SCREEN_A's 32 KB allocation: the
+; shifter only reads 200*160 = 32000 B of each screen page, so its tail
+; has 768 bytes from $77D00, of which the first 512 are DMA sound buffer
+; A. Nothing of ours is in TOS's memory, which has to be as it was when
+; the exit goes back to the desktop.
 UFW_SND_LEN           equ $00077F00          ; word: current DMA buffer length in bytes
 UFW_SND_PREVPOS       equ $00077F02          ; word: DMA offset within its buffer, last VBL
 UFW_SND_TICK          equ $00077F04          ; byte: frame counter, steer on every 4th
@@ -88,101 +83,74 @@ UFW_AY_R13SEQ         equ $00077F08          ; word: last envelope-shape sequenc
 UFW_SNDCAP            equ $00077F0A          ; byte: the SNDCAP report (SNDCAP_* bits)
 UFW_SPK_STATE         equ $00077F0B          ; byte: TT speaker setting last applied ($00 off, $FF on, $01 none yet)
 UFW_SPK_PORTA         equ $00077F0C          ; byte: YM port A as TOS left it (TT: bit 6 put back on exit)
+UFW_CONTERM           equ $00077F0D          ; byte: _conterm as TOS had it (Xpad driver only)
+UFW_BORDER_OFF        equ $7F0E              ; word, from the start of EACH page ($77F0E, $7FF0E): the border colour that page has, -1 = none yet
+UFW_VBL_FLAG          equ $00077F10          ; word: -1 from the page flip until the next VBL, which clears it
+UFW_YM_EARLY          equ $00077F12          ; byte: userfw_timerb_xpad has changed bank ahead of a late VBL
+UFW_YM_BANK           equ $00077F14          ; longword: the YM sample bank this VBL plays
+UFW_USP               equ $00077F18          ; longword: USP as TOS had it (Xpad driver only: it is userfw_timerb_xpad's sample cursor)
+UFW_SAVE              equ $00077F80          ; 32 bytes: the vectors and MFP state TOS had (see UFW_SAVE_SIZE)
+UFW_XPAD_HDR          equ $00077FD0          ; longword: Xpad block base, 0 = no driver
+UFW_XPAD_BUF0         equ $00077FD4          ; longword: address of pad 0 in buffer 0
+UFW_XPAD_BUF1         equ $00077FD8          ; longword: address of pad 0 in buffer 1
 UFW_VBL_VEC_SAVE      equ $00077FE0          ; longword: TOS VBL vector ($70)
 UFW_HAS_DMA           equ $00077FE4          ; byte: 1 = STE DMA sound detected
 UFW_PHYSBASE_SAVE     equ $00077FE8          ; longword: XBIOS Physbase result
 UFW_SCREEN_PAGE       equ $00077FEC          ; longword: current draw page address
 
-; fbdrv iteration arithmetic. Pulled out as equs so the macro body
-; below doesn't carry literal magic numbers. FBDRV_TOTAL_BYTES is
-; derived from FB_COPY_LINES (defined further down with the other
-; framebuffer constants); change FB_COPY_LINES in one place to
-; throttle how many ST scanlines the per-VBL copy touches.
-;
-; FBDRV_TOTAL_BYTES must be divisible by FBDRV_ITER_BYTES (48) so
-; the unrolled REPT covers the full byte count without a tail.
-; FB_COPY_LINES * 160 byte rows / 48 byte iters: 150*160/48=500,
-; 200*160/48=666r32. For values that don't divide evenly the trailing
-; bytes are simply not copied (they remain stale on the screen page).
-FBDRV_ITER_BYTES      equ 48                            ; 12 longwords: D0-D7 + A1-A4 (A6=src, A5=dst, A0=dedicated audio pointer, A7=SP preserved -- IRQs may fire during the macro).
-FBDRV_TOTAL_BYTES     equ (FB_COPY_LINES * FB_ROW_BYTES) ; honours FB_COPY_LINES
-FBDRV_MAIN_ITERS      equ (FBDRV_TOTAL_BYTES / FBDRV_ITER_BYTES)
-FBDRV_MAIN_BYTES      equ (FBDRV_MAIN_ITERS * FBDRV_ITER_BYTES)
-FBDRV_TAIL_BYTES      equ (FBDRV_TOTAL_BYTES - FBDRV_MAIN_BYTES)  ; 20 bytes at FB_COPY_LINES=200 (= 5 longwords)
-FBDRV_TAIL_DISP       equ FBDRV_MAIN_BYTES                        ; tail goes at page_start + FBDRV_MAIN_BYTES (= 31980)
+; The picture: 256x192 pixels, 128 bytes a row, 32 pixels (16 bytes) in
+; from the left and 4 rows down the 320x200 screen. Must match CART_FB_*
+; in rp/src/include/cart_shared.h.
+FB_ROW_BYTES          equ 160                ; a screen row: 320 px * 4 bpp / 8
+FB_ROWS               equ 200
+FB_SCREEN_BYTES       equ (FB_ROWS * FB_ROW_BYTES)
+FB_PIC_ROWS           equ 192
+FB_PIC_ROW_BYTES      equ 128
+FB_PIC_TOP            equ 4                  ; border rows above it
+FB_PIC_LEFT           equ 16                 ; border bytes left of it
+FB_PIC_GAP            equ (FB_ROW_BYTES - FB_PIC_ROW_BYTES)  ; border bytes between one row and the next
+; One past the last byte of the picture, from the start of the page.
+FB_PIC_END            equ ((FB_PIC_TOP + FB_PIC_ROWS - 1) * FB_ROW_BYTES + FB_PIC_LEFT + FB_PIC_ROW_BYTES)
 
 ;----------------------------------------------------------------
-; FBDRV_INLINE -- fully unrolled cart->ST screen framebuffer copy.
+; FBDRV_INLINE -- fully unrolled cart->ST screen copy of the picture.
 ;
-; Each REPT iteration emits:
-;   movem.l (a6)+, d0-d7/a1-a4   ; 4 B, ~108 cycles  -- read 48 B forward
-;   movem.l d0-d7/a1-a4, -(a5)   ; 4 B, ~104 cycles  -- predec store
+; Each row is three MOVEM pairs, twelve longwords twice and then eight:
+;   movem.l (a6)+, d0-d7/a1-a4   ; 108 cycles -- read 48 B forward
+;   movem.l d0-d7/a1-a4, -(a5)   ; 104 cycles -- predec store
+; and `lea -FB_PIC_GAP(a5), a5` steps over the border: 580 cycles a row,
+; 111,360 a frame. (Copying the border as well, as this used to, was
+; 141,000 of a plain ST's 160,256; with the beeper's Timer-B on top it
+; ended ~900 cycles before the next VBL, and sometimes after it.)
 ;
 ; A7 (SP) and A0 are intentionally NOT in the MOVEM list:
 ;   - A7: keeps the supervisor SP valid so IRQs can fire safely
 ;     during the macro.
 ;   - A0: dedicated to the Timer-B audio handler's read pointer.
 ;     With A0 stable across the macro, the IRQ handler doesn't have
-;     to save/restore it (-24 cyc/IRQ * ~125 IRQ/VBL = ~3000 cyc/VBL).
-;     The inline IKBD poll uses A1 (which IS in the MOVEM list and
-;     gets reloaded each iter) so it never disturbs A0.
+;     to save/restore it (-24 cyc/IRQ * ~112 IRQ/VBL). (With an Xpad
+;     driver loaded the pointer is USP: userfw_timerb_xpad.)
 ;
-; Predec mode is 4 cyc faster per iter than d16(a5) displacement
-; (8+8n vs 12+8n on 68000). The catch: predec writes each 52-byte
-; chunk into the destination ST page in REVERSE order relative to
-; the source -- chunks land from the screen-page END (offset 31980)
-; down to the START (offset 0). For the displayed image to look
-; correct, the RP side (fb_cursor_t in fb.h) pre-reverses chunks in
-; the cart FB at $FA8300, so the m68k's reversal restores the
-; natural image. See "Framebuffer chunk layout for the m68k MOVEM
-; blit" in rp/src/include/cart_shared.h for the full spec.
+; Predec mode is 4 cyc faster per store than d16(a5) displacement
+; (8+8n vs 12+8n on 68000). The catch: the groups land from the END of
+; the picture to its START, so the RP (fb_row and fb_row_group in fb.h)
+; stores them in the cart FB in that order: bottom row first, and in
+; each row bytes 80-127, then 32-79, then 0-31.
 ;
-; Caller protocol (must be set up BEFORE the macro expansion):
-;   A5 = destination ST screen page END
-;        ($70000 + 31980 or $78000 + 31980; .vbl_loop adds the
-;        FBDRV_MAIN_ITERS * FBDRV_ITER_BYTES offset via LEA after
-;        loading UFW_SCREEN_PAGE).
-;
-; Clobbers: D0-D7, A1-A4, A6. A0 and A7 are PRESERVED (A0 for the
-; Timer-B audio pointer, A7 for IRQ-safe SP).
-; A5 IS modified: after the macro
-; A5 = original SCREEN_PAGE end - (FBDRV_MAIN_ITERS * FBDRV_ITER_BYTES)
-; = original page START, which is the value .after_copy expects in A5.
-;
-; Code size: 8 B per unrolled iteration * FBDRV_MAIN_ITERS (615)
-; + 6 B setup = ~5 KB inline. Plus IKBD poll blocks every 40 iters
-; and the small d16(a5) tail MOVEM at the end.
+; Caller protocol: A5 = page + FB_PIC_END.
+; Clobbers: D0-D7, A1-A6. A0 and A7 are PRESERVED.
+; Code size: 28 B a row, ~5.3 KB inline.
 FBDRV_INLINE          macro
     movea.l #UFW_FB_SRC, a6
-    ; IKBD is serviced interrupt-driven (userfw_acia_irq), so the blit
-    ; no longer polls the ACIA inline -- it's a straight MOVEM burst.
-    rept    FBDRV_MAIN_ITERS
+    rept    FB_PIC_ROWS
     movem.l (a6)+, d0-d7/a1-a4
     movem.l d0-d7/a1-a4, -(a5)
-    endr
-    ;
-    ; Tail: copy the last FBDRV_TAIL_BYTES bytes of the blitted
-    ; region that the chunked main loop can't reach (FB_COPY_LINES *
-    ; 160 isn't a multiple of FBDRV_ITER_BYTES=48). A6 is at
-    ; UFW_FB_SRC + FBDRV_MAIN_BYTES after the REPT; A5 is back at
-    ; page_start. The RP side (fb_cursor_t) leaves these tail
-    ; bytes in NATURAL (non-reversed) order in cart-FB, so this is a
-    ; straight forward-direction copy via d16(a5).
-    ;
-    ; The register list must hold exactly FBDRV_TAIL_BYTES/4 longs.
-    ; Current `d0-d7` covers 32 bytes (= FB_COPY_LINES=200, 32000 -
-    ; 666*48 = 32). Other useful settings:
-    ;   FB_COPY_LINES=180 -> 600*48 = 28800 exactly, 0-byte tail
-    ;                       (the `ifne` skips the block entirely).
-    ;   FB_COPY_LINES=198 -> 660*48 = 31680 exactly, 0-byte tail.
-    ;   FB_COPY_LINES=199 -> 31840 - 663*48 = 16 B tail (d0-d3).
-    ;   FB_COPY_LINES=190 -> 30400 - 633*48 = 16 B tail (d0-d3).
-    ; For other tail sizes, manually adjust the register list to
-    ; cover FBDRV_TAIL_BYTES/4 longwords.
-    ifne    FBDRV_TAIL_BYTES
+    movem.l (a6)+, d0-d7/a1-a4
+    movem.l d0-d7/a1-a4, -(a5)
     movem.l (a6)+, d0-d7
-    movem.l d0-d7, FBDRV_TAIL_DISP(a5)
-    endc
+    movem.l d0-d7, -(a5)
+    lea     -FB_PIC_GAP(a5), a5
+    endr
                       endm
 
 ; Atari ST VBL interrupt vector. Replacing TOS's handler here drops
@@ -214,7 +182,7 @@ UFW_SCREEN_A          equ $00070000
 UFW_SCREEN_B          equ $00078000
 UFW_SCREEN_XOR        equ (UFW_SCREEN_A ^ UFW_SCREEN_B)
 
-UFW_FB_SRC            equ $00FA8300           ; FRAMEBUFFER_ADDR
+UFW_FB_SRC            equ $00FAA000           ; FRAMEBUFFER_ADDR
 
 ; --- YM2149 sound chip (single-channel A 4-bit DAC) ----------------
 ;
@@ -249,20 +217,34 @@ AY_BLOCK_ADDR         equ $00FA4500
 ; only.
 SPEAKER_ADDR          equ $00FA4520
 
+; The Spectrum's border colour, published by the RP with every frame
+; (cart_shared.h CART_BORDER_OFFSET; must match): one word, a palette
+; index. Drawn by ufw_border.
+BORDER_ADDR           equ $00FA4522
+
 ; Cart-shared audio sample buffer (mirrors AUDIO_BUFFER_ADDR /
 ; AUDIO_BUFFER_SIZE in main.s and CART_AUDIO_BUFFER_OFFSET in
-; rp/src/include/cart_shared.h). 256 bytes of YM ch A volume
-; nibbles, filled by the RP and read by the Timer-B handler.
+; rp/src/include/cart_shared.h).
 AUDIO_BUFFER_ADDR     equ $00FA4100
 AUDIO_BUFFER_SIZE     equ 1024
 AUDIO_BUFFER_END      equ (AUDIO_BUFFER_ADDR + AUDIO_BUFFER_SIZE)
 
-; Number of 320-px lines the cart->ST blit covers per frame. Full ST
-; low-res is 200; copying fewer leaves the bottom band of the
-; destination ST page untouched (useful for a status row or to bound
-; the blitter cost).
-FB_COPY_LINES         equ 200         ; M68k copies all 200 lines (32000 bytes = 666 chunks * 48 B + 32-byte tail). Full screen blitted.
-FB_ROW_BYTES          equ 160                 ; 320 px * 4 bpp / 8
+; Without DMA sound the Timer-B handler plays the (vA, vB) pairs in place
+; from two banks, one a VBL: userfw_vbl goes to the other bank and tells
+; the RP which one is playing with a read at that bank's tick window, and
+; the RP refills the one that is not (audio.c). With a single buffer the
+; refill, which follows the end of the copy, would overwrite the samples
+; this VBL has still to play. After a bank's last sample the RP leaves a
+; mark, that sample again with bit 7 set, which the YM ignores and
+; userfw_timerb_xpad looks for. Must match CART_AUDIO_YM_BANK_BYTES in
+; cart_shared.h and AUDIO_YMTICK*_HIBYTE in audio.c.
+YM_BANK_BYTES         equ $200
+YM_BANK_BIT           equ 1                  ; of the address's mid byte
+    ifne  AUDIO_BUFFER_ADDR&YM_BANK_BYTES
+    fail  "AUDIO_BUFFER_ADDR must have bit 9 clear: it names the YM bank"
+    endc
+YMTICK_BANK0          equ $FB9C00
+YMTICK_BANK1          equ $FB9E00
 
 ; --- IKBD ownership (Epic 3 Story 3.1) -----------------------------
 
@@ -287,20 +269,18 @@ MFP_TACR              equ $FFFFFA19          ; Timer-A control register (cleared
 MFP_TBCR              equ $FFFFFA1B          ; Timer-B control register (delay-mode + prescaler)
 MFP_TADR              equ $FFFFFA1F          ; Timer-A data register
 MFP_TIMERA_BIT        equ 5                  ; IERA/IMRA bit for Timer-A
+MFP_SERIAL_A          equ %01011110          ; IERA/IMRA: the USART's four sources and RS-232 RI
+MFP_SERIAL_B          equ %00100110          ; IERB/IMRB: Timer-C, RS-232 CTS and DCD
+MFP_RSR               equ $FFFFFA2B          ; USART receiver status
+MFP_UDR               equ $FFFFFA2F          ; USART data
 MFP_TBDR              equ $FFFFFA21          ; Timer-B data register (8-bit countdown)
 
 ; Timer-B audio rate. MFP master clock = 2.4576 MHz. We pick a /4
 ; prescaler with count 110:
 ;   f = 2.4576 MHz / (4 * 110) = 5,585.45 Hz
-; (~10.9% slower than STE-low's 6,258 Hz). The count was raised from
-; 98 -> 110 to free ~1500 cyc/VBL for the FB_COPY_LINES=200 macro;
-; sample.h is still generated at the older 6,269 Hz rate, so the
-; jingle plays back ~11% lower pitch (about 2 semitones down) -- a
-; modest but audible detune. Regenerate sample.h at 5585 Hz via
-; wav_to_ym4.py if exact pitch matters. PAL VBL = 49.92 Hz so
-; ~111.71 samples/VBL. At 2 bytes per sample (dual-ghost LUT) that's
-; ~223 bytes/VBL in the cart buffer (audio.c's AUDIO_BYTES_PER_VBL
-; = 224 matches this).
+; (~10.9% slower than STE-low's 6,258 Hz). PAL VBL = 49.92 Hz, so
+; ~111.71 samples/VBL. At 2 bytes per sample that's ~223 bytes/VBL in
+; the cart buffer (audio.c's AUDIO_BYTES_PER_VBL = 224 matches this).
 TIMERB_PRESCALER      equ 1                  ; /4 (delay mode)
 TIMERB_COUNT          equ 110                ; ~5,585 Hz (~112 samples/PAL VBL)
 
@@ -424,19 +404,51 @@ SNDCAP_TT_SPEAKER     equ 1                  ; bit: a TT, whose internal speaker
 ; The bias keeps the whole range inside one byte.
 SNDLEN_WINDOW_BASE    equ $FB8C00
 
+; --- Xpad: a gamepad ----------------------------------------------
+; Xpad (https://github.com/neilrackett/atarist-xpad) is an open standard
+; for modern gamepads on the ST. A driver ("provider") publishes a shared
+; block and installs the 'XPAD' cookie pointing at it; consumers poll the
+; block, which holds each pad twice over so that it can be read whole
+; while the driver writes the other copy. The ABI equates come from the
+; xpad submodule (lib/xpad), generated from xpad.h by its own build so
+; they cannot drift from it. The file is staged into src/inc/ by
+; target/atarist/build.sh -- see the note there about stcmd mounting only
+; this folder.
+    include "inc/xpad.inc"
+
+; Report windows: the high and low bytes of pad 0's button mask, two
+; cart-bus reads a VBL, high first; the RP commits the pair on the low
+; one, so a ring drain between the two can't tear the value (xpadin.c).
+XPAD_HI_WINDOW_BASE   equ $FB8800
+XPAD_LO_WINDOW_BASE   equ $FB8A00
+
+; TOS's _conterm: bit 0 key click, bit 1 key repeat, both done by its
+; Timer-C handler, which an Xpad driver keeps running.
+CONTERM               equ $484
+CONTERM_CLICK_REPEAT  equ %00000011
+
+; XPAD_ENABLE=1 compiles the consumer in: the cookie walk at boot, the
+; report every VBL, and keeping a driver running while userfw owns the
+; machine. A driver is an AUTO-folder program, so it is only there when
+; MDSPECCY.TOS is started from the desktop (main.s's cart_run); started
+; from the cartridge, before the AUTO folder, none is found and nothing
+; of this runs. 0 takes all of it out, to rule it out on hardware.
+    ifnd    XPAD_ENABLE
+XPAD_ENABLE           equ 1
+    endc
+
 ; FORCE_NO_DMA=1 (build flag) forces detection to report "no DMA" so
 ; the YM fallback can be exercised on an STE without a plain ST.
     ifnd    FORCE_NO_DMA
 FORCE_NO_DMA          equ 0
     endc
 
-; Save area for vectors + MFP regs we'll restore on ESC exit. Lives
-; in the top 32 bytes of the 4 KB copied-code area below ST screen
-; memory (pre_auto in main.s relocates start_rom_code..end_rom_code
-; into that area; the bootstrap occupies the bottom ~1 KB, leaving
-; the top free). A5 holds the pointer (physbase - UFW_SAVE_SIZE)
-; throughout the userfw run; the exit path recomputes from D6
-; (physbase save) in case anything clobbered A5.
+; UFW_SAVE: the vectors + MFP regs we restore on exit, with the rest of
+; our state. (It used to be the 32 bytes under TOS's screen. On a 512 KB
+; machine that is $77FE0, where UFW_PHYSBASE_SAVE and UFW_SCREEN_PAGE
+; are, so the two overwrote each other and the exit had nothing right to
+; restore; and from the desktop it is the top of the program's memory,
+; where GEMDOS put its stack.) A5 holds the pointer while it is used.
 ;   offset  0: $68  HBL vector save (long)
 ;   offset  4: $110 Timer-D vector save (long)
 ;   offset  8: $114 Timer-C vector save (long)
@@ -490,20 +502,108 @@ userfw:
     move.b  d2, UFW_SNDCAP
     move.b  #1, UFW_SPK_STATE        ; neither off nor on: the first VBL applies the setting
 
+    ; --- Locate an Xpad driver (optional) -------------------------
+    ; Find 'XPAD' in the jar, then validate the block the way
+    ; xpad_valid() does: right magic, a major version we understand,
+    ; and layout fields describing a pad area that fits inside the
+    ; block. Everything the per-VBL read trusts is checked here once,
+    ; so that path is a straight load. On any failure UFW_XPAD_HDR
+    ; stays 0 and the RP never hears from us.
+    ;
+    ; The two pad-0 addresses are precomputed now (the header's layout
+    ; fields never change) so the VBL path needs no multiply:
+    ;   buffer b, pad i  =  base + pads_offset
+    ;                       + (b * pad_count + i) * pad_size
+    ; Clobbers D0-D2/A0/A1 -- all reloaded by the boot code below.
+    ifne    XPAD_ENABLE
+    clr.l   UFW_XPAD_HDR
+    move.l  #XPAD_COOKIE, d1         ; the jar tag, not XPAD_MAGIC
+    bsr     ufw_cookie               ; d0 = the block's address, 0 if none
+    btst    #0, d0                   ; an odd one would bus-error below
+    bne     .xpad_done
+    tst.l   d0
+    beq     .xpad_done
+    movea.l d0, a1
+    cmp.l   #XPAD_MAGIC, (a1)        ; XPAD.magic -- the block sentinel,
+                                     ; deliberately a different constant
+                                     ; from the jar tag matched above
+    bne     .xpad_done
+    cmpi.b  #XPAD_VER_MAJOR, XPAD_VERSION_OFF(a1)   ; high byte = major
+    bne     .xpad_done
+
+    moveq   #0, d0
+    move.b  XPAD_PADCOUNT_OFF(a1), d0
+    beq     .xpad_done               ; no slots at all
+    move.w  XPAD_PADSIZE_OFF(a1), d1
+    cmp.w   #XPAD_PAD_SIZE_V1, d1
+    blo     .xpad_done               ; smaller than v1 = broken driver
+
+    ; pads_offset + 2 * pad_count * pad_size must fit in hdr_size.
+    ; pad_count <= 255 and pad_size is a word, so the mulu result is
+    ; taken as a long and compared unsigned -- an absurd pad_size then
+    ; fails the test rather than wrapping into it.
+    move.w  d1, d2
+    mulu    d0, d2                   ; d2 = pad_count * pad_size (long)
+    add.l   d2, d2                   ; both buffers
+    moveq   #0, d1
+    move.w  XPAD_PADSOFF_OFF(a1), d1
+    add.l   d1, d2
+    moveq   #0, d1
+    move.w  XPAD_HDRSIZE_OFF(a1), d1
+    cmp.l   d1, d2
+    bhi     .xpad_done               ; pad area runs past the block
+
+    ; Precompute pad 0 in each buffer and publish the block pointer
+    ; last, so the VBL path never sees half-built state.
+    moveq   #0, d1
+    move.w  XPAD_PADSOFF_OFF(a1), d1
+    move.l  a1, d2
+    add.l   d1, d2
+    move.l  d2, UFW_XPAD_BUF0
+    moveq   #0, d1
+    move.w  XPAD_PADSIZE_OFF(a1), d1
+    mulu    d0, d1                   ; pad_count * pad_size = buffer stride
+    add.l   d1, d2
+    move.l  d2, UFW_XPAD_BUF1
+    move.l  a1, UFW_XPAD_HDR
+
+    ; USP is userfw_timerb_xpad's sample cursor from here to the exit.
+    move.l  usp, a0
+    move.l  a0, UFW_USP
+    lea     AUDIO_BUFFER_ADDR, a0
+    move.l  a0, usp
+
+    ; TOS's Timer-C handler, which stays on for the driver, repeats and
+    ; clicks keys. One held as we start is never seen let go, as the
+    ; keyboard is ours from here on, and it would click on the YM until
+    ; the ST was reset: both off, and so is any click still sounding.
+    move.b  CONTERM.w, UFW_CONTERM
+    andi.b  #~CONTERM_CLICK_REPEAT, CONTERM.w
+    clr.l   -(sp)
+    move.w  #32, -(sp)               ; XBIOS Dosound(0): stop
+    trap    #14
+    addq.l  #6, sp
+.xpad_done:
+    endc
+
+    ; The YM's bank before the VBL handler that changes it is in place,
+    ; and the borders: neither page has one yet.
+    move.l  #AUDIO_BUFFER_ADDR, UFW_YM_BANK
+    sf      UFW_YM_EARLY
+    move.w  #-1, UFW_SCREEN_A+UFW_BORDER_OFF
+    move.w  #-1, UFW_SCREEN_B+UFW_BORDER_OFF
+
     ; Save TOS's VBL vector and install ours. We're in supervisor mode
     ; (entered via CA_INIT) so writing $70.w is legal.
     move.l  VBL_VECTOR.w, UFW_VBL_VEC_SAVE   ; TOS VBL vector saved in RAM
     lea     userfw_vbl(pc), a0
     move.l  a0, VBL_VECTOR.w
 
-    ; --- IKBD ownership setup (Epic 3 Story 3.1) ------------------
+    ; --- IKBD ownership setup --------------------------------------
     ;
-    ; A5 = save area pointer (physbase - 32). Used at boot to save
-    ; the 6 IRQ vectors + MFP IER/IMR; ESC exit recomputes A5 from
-    ; UFW_PHYSBASE_SAVE before reading the save area, so A5 doesn't
-    ; need to survive the per-VBL FBDRV_INLINE expansion.
-    movea.l UFW_PHYSBASE_SAVE, a5
-    lea     -UFW_SAVE_SIZE(a5), a5
+    ; A5 = save area pointer: the 6 IRQ vectors + MFP IER/IMR. The exit
+    ; loads it again, so A5 doesn't need to survive the VBL loop.
+    lea     UFW_SAVE, a5
 
     ; The command sentinel at CMD_MAGIC_SENTINEL is RP-owned (m68k
     ; can't write to the cart shared region) and is zeroed by the
@@ -625,6 +725,12 @@ userfw:
     ; (The MFP is already in auto-EOI mode -- set before the audio
     ; branch above -- so the Timer-B handler needs no in-service ack.)
     lea     userfw_timerb_audio(pc), a0
+    ifne    XPAD_ENABLE
+    tst.l   UFW_XPAD_HDR
+    beq.s   .timerb_set
+    lea     userfw_timerb_xpad(pc), a0
+.timerb_set:
+    endc
     move.l  a0, VEC_TIMERB.w
     move.b  #TIMERB_COUNT, MFP_TBDR.w
     move.b  #TIMERB_PRESCALER, MFP_TBCR.w
@@ -634,7 +740,7 @@ userfw:
     ; userfw touches it after this point, so the handler can rely on
     ; A0 holding a valid cart-buffer pointer at all times -- saves
     ; the push/pop around it in the hot IRQ path (-24 cyc/fire).
-    movea.l #AUDIO_BUFFER_ADDR, a0
+    movea.l UFW_YM_BANK, a0
 
     bset    #0, MFP_IERA.w                ; Timer-B IRQ enable (IERA bit 0)
     bset    #0, MFP_IMRA.w                ; Timer-B IRQ unmask (IMRA bit 0)
@@ -683,6 +789,44 @@ userfw:
     bset    #MFP_ACIA_BIT, MFP_IERB.w     ; md-speccy: enable keyboard/MIDI ACIA IRQ
     bset    #MFP_ACIA_BIT, MFP_IMRB.w     ;         and unmask it
 
+    ; --- An Xpad driver keeps running -----------------------------
+    ; Two of TOS's interrupts stay on for it, as TOS had them:
+    ;   - the serial port's. COMpad reads its adapter through TOS's AUX
+    ;     input buffer, which TOS's receive interrupt fills; without it
+    ;     the pad stays for ever as it was when we started.
+    ;   - the 200 Hz Timer-C, whose handler calls etv_timer ($400),
+    ;     where a driver hooks in. It cannot be called by hand: a hook
+    ;     there may end with TOS's own, which returns into TOS's Timer-C
+    ;     handler and rte's off its interrupt frame. TCDCR was left
+    ;     alone above, so the timer is still counting; userfw_timer_c
+    ;     passes it on to TOS.
+    ; Only with a driver: otherwise they stay off. A5 is still UFW_SAVE;
+    ; A0 may be the YM cursor by now.
+    ifne    XPAD_ENABLE
+    tst.l   UFW_XPAD_HDR
+    beq.s   .no_provider
+    lea     userfw_timer_c(pc), a1
+    move.l  a1, VEC_TIMERC.w
+    move.b  24(a5), d0
+    andi.b  #MFP_SERIAL_A, d0
+    or.b    d0, MFP_IERA.w
+    move.b  26(a5), d0
+    andi.b  #MFP_SERIAL_A, d0
+    or.b    d0, MFP_IMRA.w
+    move.b  25(a5), d0
+    andi.b  #MFP_SERIAL_B, d0
+    or.b    d0, MFP_IERB.w
+    move.b  27(a5), d0
+    andi.b  #MFP_SERIAL_B, d0
+    or.b    d0, MFP_IMRB.w
+    ; A byte that came while they were off is still in the receiver, and
+    ; its interrupt will not come again: empty it, or nothing more may
+    ; ever arrive. The driver resynchronises past the gap.
+    tst.b   MFP_RSR.w
+    tst.b   MFP_UDR.w
+.no_provider:
+    endc
+
     ; Interrupts back on (caller's level, typically $2300).
     move.w  (sp)+, sr
 
@@ -718,25 +862,33 @@ userfw:
 
     ; Pin IRQ state for the duration of .vbl_loop:
     ;   SR = $2300: supervisor mode, IPL=3. Blocks levels 1-3 (HBL
-    ;   at IPL 2), allows VBL at IPL 4 and MFP at IPL 6. The only
-    ;   MFP source enabled is Timer-B (IERA/IMRA bit 0), so the
-    ;   m68k sees VBL + Timer-B IRQs.
+    ;   at IPL 2), allows VBL at IPL 4 and MFP at IPL 6: the sound
+    ;   timer, the ACIA and, for an Xpad driver, Timer-C and the
+    ;   serial port.
     move.w  #$2300, sr
 
     ; --- Per-VBL loop ---
+    move.w  #-1, UFW_VBL_FLAG
 .vbl_loop:
-    ; CPU-halt wait for the next vsync. The m68k `stop #$2300` halts
-    ; until an IRQ at level > 3 fires (VBL at IPL=4, MFP at IPL=6).
-    ; Because Timer-B (MFP) can be re-enabled for audio/IKBD work,
-    ; we can't assume the next wake is the VBL -- the userfw_vbl
-    ; handler clears UFW_VBL_FLAG, but the dummy MFP handlers do
-    ; not. After each wake we check the flag; if it's still set the
-    ; wake came from a non-VBL IRQ and we `stop` again.
-    move.w  #-1, UFW_VBL_FLAG.w
+    ; CPU-halt wait for the next vsync, which clears UFW_VBL_FLAG. Any
+    ; other interrupt (the sound timer, the ACIA, an Xpad driver's) ends
+    ; the `stop` as well, so look at the flag after each. The look is at
+    ; IPL 7 and `stop` lowers it in the same instruction, so a VBL cannot
+    ; slip in between and be slept through.
+    ;
+    ; The flag is armed as the page is flipped (.after_copy), not here: a
+    ; border fill that ran on past the VBL finds it clear, and the next
+    ; frame starts at once instead of a whole VBL later. A flip that came
+    ; after the VBL still waits for the next, as the page to draw on is
+    ; the one being shown until then.
 .wait_vbl:
+    ori.w   #$0700, sr
+    tst.w   UFW_VBL_FLAG
+    beq.s   .vbl_seen
     stop    #$2300
-    tst.w   UFW_VBL_FLAG.w
-    bne.s   .wait_vbl
+    bra.s   .wait_vbl
+.vbl_seen:
+    move.w  #$2300, sr
 
     ifne    FBDRV_DEBUG_MARKS
     move.w  #BLIT_MARK_VSYNC, PALETTE_IDX0.w   ; border = vsync mark
@@ -761,20 +913,17 @@ userfw:
     ; a TT and the setting changed). Clobbers D0/D1/A2, as above.
     bsr     ufw_speaker_apply
 
-    ; A5 = END of the screen page chunk-covered region. FBDRV_INLINE
-    ; uses predec MOVEM (`movem.l list, -(a5)`) and walks A5 backwards
-    ; from page_end down to page_start as it stores chunks in reverse
-    ; order. After FBDRV_MAIN_ITERS iters A5 ends at the page START,
-    ; which is the value .after_copy below expects in A5.
+    ; A5 = one past the picture's last byte in the hidden page.
+    ; FBDRV_INLINE walks it backwards with predec MOVEMs.
     movea.l UFW_SCREEN_PAGE, a5
-    lea     (FBDRV_MAIN_ITERS * FBDRV_ITER_BYTES)(a5), a5
+    lea     FB_PIC_END(a5), a5
 
     ; Pure 68000 CPU copy via the FBDRV_INLINE macro (defined in
     ; the constants block). Same code path on plain ST / STE /
     ; MegaSTE / TT / Falcon -- no _MCH cookie dispatch, no STE
     ; blitter.
     ;
-    ; FBDRV_INLINE clobbers D0-D7, A1-A4, A6. A0 and A7 (SP) are
+    ; FBDRV_INLINE clobbers D0-D7, A1-A6. A0 and A7 (SP) are
     ; PRESERVED (not in the MOVEM list): A0 holds the Timer-B
     ; handler's dedicated audio buffer pointer (initialised at boot,
     ; advances + wraps inside the handler), A7 keeps the supervisor
@@ -801,11 +950,50 @@ userfw:
     lea     SNDCAP_WINDOW_BASE, a1
     tst.b   (a1, d1.w)
 
+    ; Report pad 0's Xpad buttons to the RP, when a driver was found at
+    ; boot. Read tear-free the way the standard prescribes: sample seq
+    ; and active, copy, then recheck both -- the driver bumps seq before
+    ; flipping active, so a mismatch means the copy straddled a refresh
+    ; and this frame is simply skipped. A slot with no pad in it (type 0)
+    ; is skipped too, which is what tells the RP there is none. D0-D3/A1/
+    ; A2 are scratch here.
+    ifne    XPAD_ENABLE
+    move.l  UFW_XPAD_HDR, d1
+    beq.s   .no_xpad
+    movea.l d1, a1
+    move.w  XPAD_SEQ_OFF(a1), d3         ; seq before
+    movea.l UFW_XPAD_BUF0, a2
+    move.b  XPAD_ACTIVE_OFF(a1), d2      ; front buffer index
+    beq.s   .xpad_have_buf
+    movea.l UFW_XPAD_BUF1, a2
+.xpad_have_buf:
+    move.l  (a2), d0                     ; buttons
+    tst.b   XPAD_PAD_TYPE(a2)            ; 0 = nothing in this slot
+    beq.s   .no_xpad
+    cmp.b   XPAD_ACTIVE_OFF(a1), d2      ; buffer flipped under us?
+    bne.s   .no_xpad
+    cmp.w   XPAD_SEQ_OFF(a1), d3         ; refreshed under us?
+    bne.s   .no_xpad
+    ; High byte first, low byte second -- the RP commits the pair on the
+    ; low byte. Only D1's low word indexes the window, so the high byte
+    ; needs a word shift (which leaves the top 8 bits clear -- no mask)
+    ; and the low byte a zero-extended byte move.
+    move.w  d0, d1
+    lsr.w   #8, d1
+    lea     XPAD_HI_WINDOW_BASE, a2
+    tst.b   (a2, d1.w)
+    moveq   #0, d1
+    move.b  d0, d1
+    lea     XPAD_LO_WINDOW_BASE, a2
+    tst.b   (a2, d1.w)
+.no_xpad:
+    endc
+
     ; When DMA sound is active, refill the buffer the DMA is NOT reading
     ; (double-buffer), so the write never crosses the DMA read pointer.
     ; userfw_snd_irq has already pointed the loop at it. D1/D2/D3/A1/A2
-    ; are scratch (clobbered by FBDRV_INLINE; the page-flip below uses
-    ; A5/D0). 128 longwords from the cart via move.l (a1)+,(a2)+ / dbf.
+    ; are scratch (clobbered by FBDRV_INLINE). 128 longwords from the
+    ; cart via move.l (a1)+,(a2)+ / dbf.
     tst.b   UFW_HAS_DMA
     beq     .no_dma_refill
 
@@ -888,22 +1076,25 @@ userfw:
     dbf     d1, .ste_snd_copy
 .no_dma_refill:
 
-    ; Flip the video base to the just-written page. A5 still holds
-    ; UFW_SCREEN_PAGE (preserved by FBDRV_INLINE). Only the MID byte
+    ; Flip the video base to the just-written page. Only the MID byte
     ; of the screen base differs between the two pages -- HIGH was
     ; written once at boot (constant $07 for both $70000 / $78000).
     ;
     ; UFW_SCREEN_PAGE is a 32-bit address stored big-endian, so byte
     ; +2 of the longword is exactly the MID byte (bits 8..15) we need
-    ; to write to VIDEO_BASE_ADDR_MID. Read it straight from memory
-    ; instead of recomputing via lsr/move chain from A5.
+    ; to write to VIDEO_BASE_ADDR_MID.
+    ;
+    ; The page and its border's colour are kept for ufw_border below: the
+    ; colour goes with this picture, and after the ack the RP may be
+    ; writing the next one's.
+    movea.l UFW_SCREEN_PAGE, a5
+    move.w  BORDER_ADDR, d0
     move.b  UFW_SCREEN_PAGE+2, VIDEO_BASE_ADDR_MID.w
+    move.w  #-1, UFW_VBL_FLAG            ; .wait_vbl: until this page is on show
 
     ; Toggle UFW_SCREEN_PAGE between SCREEN_A and SCREEN_B for the
     ; next frame.
-    move.l  a5, d0
-    eor.l   #UFW_SCREEN_XOR, d0
-    move.l  d0, UFW_SCREEN_PAGE
+    eori.w  #UFW_SCREEN_XOR, UFW_SCREEN_PAGE+2
 
     ; Frame-sync ack: one cart-bus read tells the RP the blit is
     ; finished and the cart FB is free to overwrite. Emitted every
@@ -911,6 +1102,17 @@ userfw:
     ; commemul ring captures the read; fb_wait_vbl() on the RP blocks
     ; until it sees this before writing the next frame into the FB.
     tst.b   VBLSYNC_ADDR
+
+    ; The border round the picture, when this page's is not that colour
+    ; already. After the flip and the ack so that it holds up neither: on
+    ; a plain ST with an Xpad driver and the beeper it may run on past the
+    ; VBL that shows the page, but it is done long before the beam gets
+    ; there from the blank lines above. Clobbers D0-D7/A1/A5.
+    cmp.w   UFW_BORDER_OFF(a5), d0
+    beq.s   .border_done
+    move.w  d0, UFW_BORDER_OFF(a5)
+    bsr     ufw_border
+.border_done:
 
 .input_check:
     ; ESC detection (Story 3.5): the RP-side IKBD demux writes
@@ -931,10 +1133,8 @@ userfw:
     move.b  #$00, STE_DMA_CTRL.w
 .no_dma_stop:
 
-    ; Recompute the save-area pointer from UFW_PHYSBASE_SAVE in
-    ; case anything clobbered A5 during the run.
-    movea.l UFW_PHYSBASE_SAVE, a5
-    lea     -UFW_SAVE_SIZE(a5), a5
+    ; What TOS had.
+    lea     UFW_SAVE, a5
 
     ; Stop both timers so no IRQ can fire mid-restore.
     clr.b   MFP_TBCR.w
@@ -983,6 +1183,17 @@ userfw:
     ; Restore TOS's VBL vector ($70 save from UFW_VBL_VEC_SAVE).
     move.l  UFW_VBL_VEC_SAVE, VBL_VECTOR.w
 
+    ; Key click and repeat, off while an Xpad driver kept Timer-C going,
+    ; and USP.
+    ifne    XPAD_ENABLE
+    tst.l   UFW_XPAD_HDR
+    beq.s   .conterm_back
+    move.b  UFW_CONTERM, CONTERM.w
+    movea.l UFW_USP, a0
+    move.l  a0, usp
+.conterm_back:
+    endc
+
     ; Restore SR to TOS's usual IPL=3 (matches md-oric main.s:230).
     ; From here on TOS handles HBL / Timer / ACIA again -- IKBD will
     ; re-pump GEMDOS's keyboard buffer, GEM mouse cursor revives, etc.
@@ -996,6 +1207,51 @@ userfw:
     trap    #14
     lea     12(sp), sp
     rts
+
+; -------------------------------------------------------------------
+; ufw_border -- fill the border round the picture. D0 = its colour, A5 =
+; the start of the page. From the end of the page upwards: the 4 rows
+; below the picture; then the right edge of each row with the left edge
+; of the next, 32 consecutive bytes; then the 4 rows above. ~19,000
+; cycles, on the two frames after a change of colour (one a page).
+;
+; Clobbers D0-D7/A1/A5. A0 (the Timer-B cursor) is left alone.
+ufw_border:
+    move.w  d0, d1
+    andi.w  #3, d0                        ; planes 0 and 1...
+    lsl.w   #2, d0
+    lsr.w   #2, d1                        ; ...and 2 and 3
+    andi.w  #3, d1
+    lsl.w   #2, d1
+    lea     .planes(pc), a1
+    move.l  (a1, d0.w), d0
+    move.l  (a1, d1.w), d1
+    move.l  d0, d2                        ; 64 pixels of it in D0-D7
+    move.l  d1, d3
+    move.l  d0, d4
+    move.l  d1, d5
+    move.l  d0, d6
+    move.l  d1, d7
+    lea     (FB_PIC_TOP*FB_ROW_BYTES+FB_PIC_LEFT)(a5), a1   ; the picture's first byte
+    lea     FB_SCREEN_BYTES(a5), a5
+    rept    FB_PIC_TOP*FB_ROW_BYTES/FB_PIC_GAP
+    movem.l d0-d7, -(a5)
+    endr
+    lea     FB_PIC_LEFT(a5), a5           ; the last row's right edge, and 16 bytes again
+.sides:
+    rept    8
+    movem.l d0-d7, -(a5)
+    lea     -FB_PIC_ROW_BYTES(a5), a5
+    endr
+    cmpa.l  a1, a5                        ; FB_PIC_ROWS = 24 times round
+    bne.s   .sides
+    movem.l d0-d3, -(a5)                  ; the first row's left edge
+    rept    FB_PIC_TOP*FB_ROW_BYTES/FB_PIC_GAP
+    movem.l d0-d7, -(a5)
+    endr
+    rts
+.planes:                                  ; two planes' words, by two bits of the colour
+    dc.l    $00000000, $FFFF0000, $0000FFFF, $FFFFFFFF
 
 ; -------------------------------------------------------------------
 ; ufw_ay_apply -- once per VBL: hand the YM to the Spectrum 128's AY (or
@@ -1152,26 +1408,49 @@ ufw_cookie:
     rts
 
 ; -------------------------------------------------------------------
-; userfw_vbl -- VBL interrupt handler. Two jobs:
-;   1. Reset A0 to AUDIO_BUFFER_ADDR. This is the cart-buffer base,
-;      and Timer-B will start consuming samples from offset 0 on
-;      the next IRQ. Pinning A0 = base once per VBL eliminates the
-;      explicit `cmpa.l + bcs.s` wrap in the Timer-B hot path, so
-;      that handler shrinks to a single `move.b (a0)+, YM_DATA.w`
-;      + rte. A0 is dedicated to audio (excluded from the
-;      FBDRV_INLINE MOVEM list and from the IKBD poll), so it's
-;      safe to overwrite here from IRQ context.
-;   2. Clear UFW_VBL_FLAG so .vbl_loop's `stop`-then-check wait can
+; userfw_vbl -- VBL interrupt handler. Three jobs:
+;   1. Change YM sample bank and point A0 at its start: Timer-B will
+;      consume samples from there on the next IRQ. Pinning A0 once per
+;      VBL eliminates the explicit wrap in the Timer-B hot path. A0 is
+;      dedicated to audio (excluded from the FBDRV_INLINE MOVEM list),
+;      so it's safe to overwrite here from IRQ context -- unless there
+;      is an Xpad driver, whose code this may have interrupted: then
+;      the cursor is USP (userfw_timerb_xpad).
+;   2. Tell the RP which bank that is, so that it refills the other: one
+;      cart-bus read. (On a DMA-sound machine nobody listens.)
+;   3. Clear UFW_VBL_FLAG so .vbl_loop's `stop`-then-check wait can
 ;      distinguish a VBL wake from a Timer-B (or other MFP) wake.
 ;
 ; This replaces TOS's VBL handler entirely while userfw is running,
-; so mouse / cursor-blink / keyboard-repeat / _vblqueue all stop
-; firing. The ACIA IRQ ($118) is stubbed too, so GEMDOS's keyboard
-; buffer is no longer filled; ESC detection runs through the inline
-; IKBD poll in FBDRV_INLINE.
+; so mouse / cursor-blink / _vblqueue all stop firing. The ACIA IRQ
+; ($118) is ours too, so GEMDOS's keyboard buffer is no longer filled.
 userfw_vbl:
-    movea.l #AUDIO_BUFFER_ADDR, a0
-    clr.w   UFW_VBL_FLAG.w
+    ifne    XPAD_ENABLE
+    tst.l   UFW_XPAD_HDR
+    beq.s   .no_driver
+    ori.w   #$0700, sr                    ; userfw_timerb_xpad changes these too
+    tst.b   UFW_YM_EARLY                  ; has it changed bank already?
+    sf      UFW_YM_EARLY
+    bne.s   .tell
+    eori.w  #YM_BANK_BYTES, UFW_YM_BANK+2
+    move.l  a0, -(sp)
+    movea.l UFW_YM_BANK, a0
+    move.l  a0, usp
+    movea.l (sp)+, a0
+    bra.s   .tell
+.no_driver:
+    endc
+    eori.w  #YM_BANK_BYTES, UFW_YM_BANK+2
+    movea.l UFW_YM_BANK, a0               ; in one go: Timer-B can fire anywhere here
+.tell:
+    btst    #YM_BANK_BIT, UFW_YM_BANK+2
+    bne.s   .on_bank1
+    tst.b   YMTICK_BANK0
+    bra.s   .told
+.on_bank1:
+    tst.b   YMTICK_BANK1
+.told:
+    clr.w   UFW_VBL_FLAG
     rte
 
 ; -------------------------------------------------------------------
@@ -1187,8 +1466,8 @@ userfw_vbl:
 ;   3. Write vB to YM ch B vol.
 ;   4. Re-latch reg 8 so the next fire writes ch A immediately.
 ;
-; A0 is a DEDICATED cart audio-buffer cursor (userfw_vbl resets it
-; to AUDIO_BUFFER_ADDR each VBL; postinc walks 2 bytes/fire).
+; A0 is a DEDICATED cart audio-buffer cursor (userfw_vbl points it at
+; the other bank each VBL; postinc walks 2 bytes/fire).
 ;
 ; MFP is in auto-EOI mode (VR S=0) so the in-service bit clears
 ; automatically on each IACK cycle.
@@ -1200,15 +1479,60 @@ userfw_vbl:
 ;   move.b  #YM_REG_CHA_VOL, YM_SELECT.w   ; 12 cyc -- re-latch reg 8
 ;   rte                                    ; 20 cyc
 ;   ---                                    ; 68 cyc/IRQ
-; At 12,539 Hz: 68 * 251 = ~17.1 k cyc/VBL = 2.1 ms = 10.7% CPU.
-; Combined with FB_COPY_LINES=100 macro (~8.8 ms / VBL = 44%),
-; total VBL load ~55%, leaving ~9.1 ms slack.
 userfw_timerb_audio:
     move.b  (a0)+, YM_DATA.w               ; vA -> ch A vol
     move.b  #YM_REG_CHB_VOL, YM_SELECT.w   ; latch ch B vol reg
     move.b  (a0)+, YM_DATA.w               ; vB -> ch B vol
     move.b  #YM_REG_CHA_VOL, YM_SELECT.w   ; back to ch A vol reg for next fire
     rte
+
+; -------------------------------------------------------------------
+; userfw_timerb_xpad -- the same with an Xpad driver about, for 40
+; cycles more a sample. TOS's Timer-C handler and the driver it calls run
+; below IPL 6 (userfw_timer_c; COMpad lowers it itself), so a sample can
+; fire inside them. So:
+;   - the cursor is USP, not A0, which would be theirs then: it would
+;     play their memory and move their pointer. Nothing runs in user mode
+;     while userfw does, and it is quicker to get at than memory;
+;   - reg 8 is latched first, not left latched by the last sample, in case
+;     they wrote to the YM in between: with port A latched a sample would
+;     land on the floppy selects;
+;   - they hold off the VBL (COMpad for 2 ms and more, when the pad has
+;     just moved), so the bank may run out before userfw_vbl changes it.
+;     The mark after its last sample says so, and the bank is changed here.
+    ifne    XPAD_ENABLE
+userfw_timerb_xpad:
+    move.l  a0, -(sp)
+    move.l  usp, a0
+    move.b  #YM_REG_CHA_VOL, YM_SELECT.w
+    move.b  (a0)+, YM_DATA.w               ; vA -> ch A vol
+    bmi.s   .bank_end                      ; the mark
+.ch_b:
+    move.b  #YM_REG_CHB_VOL, YM_SELECT.w
+    move.b  (a0)+, YM_DATA.w               ; vB -> ch B vol
+    move.l  a0, usp
+    movea.l (sp)+, a0
+    rte
+.bank_end:
+    eori.w  #YM_BANK_BYTES, UFW_YM_BANK+2
+    st      UFW_YM_EARLY                   ; userfw_vbl: do not change it again
+    movea.l UFW_YM_BANK, a0
+    move.b  (a0)+, YM_DATA.w
+    bra.s   .ch_b
+
+; -------------------------------------------------------------------
+; userfw_timer_c -- with an Xpad driver only: TOS's 200 Hz Timer-C
+; handler, which calls etv_timer for the driver, at IPL 5 rather than the
+; MFP's 6. It runs for a couple of lines at a time, and at 6 it would
+; hold off the beeper's samples; at 5 they, the DMA frame end and the
+; ACIA are taken inside it (the MFP is in auto-EOI mode, so nothing in
+; service blocks them). The VBL still waits, as it does under TOS. TOS's
+; handler rte's off this interrupt's frame.
+userfw_timer_c:
+    move.w  #$2500, sr
+    move.l  UFW_SAVE+8, -(sp)              ; TOS's Timer-C handler
+    rts
+    endc
 
 ; -------------------------------------------------------------------
 ; userfw_acia_irq -- keyboard/MIDI ACIA IRQ handler.

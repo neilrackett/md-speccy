@@ -118,7 +118,9 @@ extern "C" {
 #define MEM_PAGE_MASK (MEM_PAGE_SIZE-1)
 
 #define MEM_NUM_PAGES (MEM_ADDR_RANGE / MEM_PAGE_SIZE)
-#define MEM_NUM_LAYERS (4U)
+/* MODIFIED (md-speccy): 1, not 4. Only layer 0 is ever mapped, and each
+   costs 512 bytes. */
+#define MEM_NUM_LAYERS (1U)
 
 /* a memory page item maps a chunk of emulator memory to host memory */
 typedef struct {

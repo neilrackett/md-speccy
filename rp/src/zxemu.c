@@ -6,9 +6,10 @@
  * framebuffer template. Ported from the upstream zx2040 project
  * (Copyright (C) 2024 Salvatore Sanfilippo, MIT licence), replacing
  * its ST77xx display / GPIO input / PWM audio / flash game storage
- * with the template's 320x200 framebuffer, Atari ST keyboard input,
- * YM2149 audio and SD-card game storage. The emulator core under zx/
- * is vendored unmodified under its original licence.
+ * with the cartridge framebuffer, Atari ST keyboard, joystick and gamepad
+ * input, DMA / YM2149 audio and SD-card game storage. The emulator core
+ * under zx/ is vendored under its original licence, with our changes
+ * marked MODIFIED (md-speccy).
  */
 
 #include <stdio.h>
@@ -18,10 +19,12 @@
 #include "pico/stdlib.h"
 
 #include "audio.h"
-#include "fb.h"           // cart-FB cursor (and cart_shared.h's layout)
+#include "fb.h"           // cart-FB rows (and cart_shared.h's layout)
 #include "palette.h"
 #include "cart_shared.h"  // __cart_app_free() for the buffers parked below
 #include "debug.h"
+#include "xpad.h"         // XPAD_* buttons (lib/xpad)
+#include "xpadin.h"
 #include "zxemu.h"
 
 #include "device_config.h" // Audio / display metrics.
@@ -50,14 +53,6 @@ void vram_set_display(const uint8_t *bank);
 #include "settings/settings.h"
 #include "builtin_game.h"      // embedded games seeded into the app folder
 #include "builtin_pongwars.h"
-
-// The Spectrum bitmap (256x192) is shown 1:1, centred in the 320x200
-// ST low-res screen; the surrounding margin is the Spectrum border.
-// ZX_FB_X0 must stay a multiple of 16 (whole ST planar groups).
-#define ZX_FB_ROW_BYTES 160                   // ST low-res: 320 px, 4 planes
-#define ZX_FB_X0 ((320 - 256) / 2)            // 32
-#define ZX_FB_Y0 ((200 - 192) / 2)            // 4
-_Static_assert(ZX_FB_X0 % 16 == 0, "bitmap must start on an ST group");
 
 #define ZX_DEFAULT_SCANLINE_PERIOD 150
 
@@ -243,8 +238,6 @@ struct emustate {
     uint16_t ui_crop_x1, ui_crop_x2, ui_crop_y1, ui_crop_y2;
 
     uint8_t dirty_vram[24]; // Track rows that changed since last update.
-    uint8_t last_update_border_color; // Track last border color to update the
-                                      // screen border only if it changed.
 
     // Speed sampling, averaged over a ~1 s window by zxemu_render_frame()
     // and reported in the About pop-over.
@@ -484,6 +477,12 @@ void ui_go_next_prev_game(int dir) {
     }
 }
 
+// Open or close the menu.
+static void ui_toggle_menu(void) {
+    EMU.menu_active = !EMU.menu_active;
+    if (!EMU.menu_active) EMU.menu_left_at_tick = EMU.tick;
+}
+
 // Fire / Enter / Space on the highlighted item: load a game and drop into
 // play, or fire an action (Exit). Settings items do nothing on select.
 static void ui_menu_select(void) {
@@ -666,10 +665,9 @@ void vram_reset_dirty(void) {
 
 // Set the bitmap of modified scanlines to all ones: this way
 // the update_display() function will be forced to do a full
-// refresh, border included.
+// refresh.
 void vram_force_dirty(void) {
     memset(EMU.dirty_vram,0xff,sizeof(EMU.dirty_vram));
-    EMU.last_update_border_color = 0xff; // Impossible color: update forced.
 }
 
 // zx.h: the displayed screen bank is now `bank` (machine start, or the
@@ -724,76 +722,50 @@ static inline __attribute__((always_inline)) void zx_cell_planes(
     *hi = zx_plane_lanes[paper >> 2] ^ (zx_plane_lanes[diff >> 2] & b);
 }
 
-// Fill `bytes` of the image from byte offset `o` with border colour
-// groups (both offsets multiples of 8).
-static inline void zx_fill_run(uint32_t o, uint32_t bytes,
-                               uint32_t lo, uint32_t hi) {
-    fb_cursor_t cur;
-    fb_cursor_seek(&cur, o);
-    for (uint32_t n = bytes / 8u; n; n--) fb_cursor_put(&cur, lo, hi);
-}
-
 // Decode the 256x192 Spectrum bitmap + attribute VRAM straight into the
-// ST planar cart framebuffer, centred at (ZX_FB_X0, ZX_FB_Y0); the margin
-// is the border colour. Runs once per VBL, right after fb_wait_vbl() (the
-// cart FB is the m68k's source, so this is the only time it may be
-// written). Each 16-pixel ST group is two attribute cells, written as two
-// 32-bit stores through an fb_cursor_t, which takes care of the cart FB's
-// reversed chunk order.
+// ST planar cart framebuffer, and publish the border colour, which the
+// m68k draws round the picture itself. Runs once per VBL, right after
+// fb_wait_vbl() (the cart FB is the m68k's source, so this is the only
+// time it may be written). Each 16-pixel ST group is two attribute cells,
+// written as two 32-bit stores; fb_row_group() knows where each one goes.
 //
-// Rows go bottom-up, border first: the m68k's next blit copies the image
-// bottom-up too, starting at the next VBL, so the writes stay ahead of it
-// (see fb_wait_vbl).
+// Rows go bottom-up: the m68k's next blit copies the picture bottom-up
+// too, starting at the next VBL, so the writes stay ahead of it (see
+// fb_wait_vbl).
 //
 // Incremental: only rows flagged in EMU.dirty_vram (maintained by the
-// mem.h write hooks) are re-decoded, and the border is repainted only
-// when its colour changes -- callers that bypass the write hooks (menu
-// overlay, snapshot loads, FLASH blink) must call vram_force_dirty()
-// first. The cart FB keeps the last frame between calls, which is what
-// makes skipping clean rows correct.
+// mem.h write hooks) are re-decoded -- callers that bypass the write
+// hooks (menu overlay, snapshot loads, FLASH blink) must call
+// vram_force_dirty() first. The cart FB keeps the last frame between
+// calls, which is what makes skipping clean rows correct.
+_Static_assert(CART_BORDER_OFFSET + 2 <= 0x4800,
+               "border word must stay below .cart_app_free");
+
 #pragma GCC push_options
 #pragma GCC optimize("O2")
 void __not_in_flash_func(update_display)(void) {
     const uint8_t *vmem = EMU.zx.ram[EMU.zx.display_ram_bank];
-    const uint8_t border = EMU.show_border ? EMU.zx.border_color : 0;
     const uint32_t flash_mask = zx_blink_phase ? 0x80u : 0u;
 
-    // Border changed (or vram_force_dirty's 0xff sentinel): repaint the
-    // margin, then every bitmap row. In image order the margin is: the
-    // last bitmap row's right edge plus the bottom rows, the right edge of
-    // each row plus the left edge of the next, and the top rows plus the
-    // first bitmap row's left edge.
-    bool full = false;
-    if (border != EMU.last_update_border_color) {
-        const uint32_t lo = zx_plane_lanes[border & 3] * 0x0101u;
-        const uint32_t hi = zx_plane_lanes[border >> 2] * 0x0101u;
-        const uint32_t right = (ZX_FB_X0 + 256) / 2;  // bytes into a row
-        const uint32_t edges = ZX_FB_ROW_BYTES - 256 / 2;
-        zx_fill_run((ZX_FB_Y0 + 191) * ZX_FB_ROW_BYTES + right,
-                    CART_FRAMEBUFFER_SIZE -
-                        ((ZX_FB_Y0 + 191) * ZX_FB_ROW_BYTES + right),
-                    lo, hi);
-        for (int y = ZX_FB_Y0 + 190; y >= ZX_FB_Y0; y--)
-            zx_fill_run(y * ZX_FB_ROW_BYTES + right, edges, lo, hi);
-        zx_fill_run(0, ZX_FB_Y0 * ZX_FB_ROW_BYTES + ZX_FB_X0 / 2, lo, hi);
-        EMU.last_update_border_color = border;
-        full = true;
-    }
+    *(volatile uint16_t *)((uint8_t *)&__rom_in_ram_start__ +
+                           CART_BORDER_OFFSET) =
+        EMU.show_border ? EMU.zx.border_color : 0;
 
     for (int py = 191; py >= 0; py--) {
-        if (!full && !(EMU.dirty_vram[py >> 3] & (1u << (py & 7)))) continue;
+        if (!(EMU.dirty_vram[py >> 3] & (1u << (py & 7)))) continue;
         const uint8_t *row = vmem +
             (((py & 0xC0) << 5) | ((py & 0x07) << 8) | ((py & 0x38) << 2));
         const uint8_t *attrrow = vmem + 0x1800 + ((py >> 3) << 5);
-        fb_cursor_t cur;
-        fb_cursor_seek(&cur, (ZX_FB_Y0 + py) * ZX_FB_ROW_BYTES + ZX_FB_X0 / 2);
+        uint32_t *fbrow = fb_row(py);
 
         for (int bx = 0; bx < 32; bx += 2) {
             uint32_t llo, lhi, rlo, rhi;
             zx_cell_planes(row[bx], attrrow[bx], flash_mask, &llo, &lhi);
             zx_cell_planes(row[bx + 1], attrrow[bx + 1], flash_mask,
                            &rlo, &rhi);
-            fb_cursor_put(&cur, rlo | (llo << 8), rhi | (lhi << 8));
+            uint32_t *p = fb_row_group(fbrow, bx / 2);
+            p[0] = rlo | (llo << 8);
+            p[1] = rhi | (lhi << 8);
         }
     }
 
@@ -1310,10 +1282,7 @@ void zxemu_handle_key(const ikbd_key_event_t *k) {
     // ESC toggles the game / settings menu. We own the ESC key here
     // (auto-exit is disabled at init); exit to GEM is the menu's Exit item.
     if (sc == ST_SC_ESC) {
-        if (press) {
-            EMU.menu_active = !EMU.menu_active;
-            if (!EMU.menu_active) EMU.menu_left_at_tick = EMU.tick;
-        }
+        if (press) ui_toggle_menu();
         return;
     }
 
@@ -1458,14 +1427,34 @@ static void zx_speaker_publish(void) {
     *spk = EMU.tt_speaker != 0;
 }
 
+// A gamepad, when an Xpad driver is loaded on the ST (xpadin.c). It is
+// the Kempston joystick, whatever the menu's cursor setting says, exactly
+// as the ST joystick is, with any of its four face buttons as fire. Select
+// or Guide opens and closes the menu, as ESC does; Start is Enter.
+#define PAD_FIRE (XPAD_SOUTH | XPAD_EAST | XPAD_NORTH | XPAD_WEST)
+#define PAD_MENU (XPAD_SELECT | XPAD_MODE)
+_Static_assert(XPAD_UP == 1 && XPAD_DOWN == 2 && XPAD_LEFT == 4 &&
+               XPAD_RIGHT == 8, "the d-pad's bits are ikbd_get_joystick()'s");
+
 void zxemu_render_frame(void) {
     uint8_t joy = ikbd_get_joystick();  // bit0 up,1 down,2 left,3 right,7 fire
+    uint16_t pad = 0;
+    (void)xpadin_get(&pad);             // left at 0 with no pad
+    joy |= pad & 0x0F;
+    if (pad & PAD_FIRE) joy |= 0x80;
     static uint8_t prev_joy = 0;
+    static uint16_t prev_pad = 0;
+    const uint16_t pad_edge = pad & (uint16_t)~prev_pad;
+    prev_pad = pad;
+    bool enter = false;                 // the pad is holding Enter down
 
     if (EMU.about_active) {
         // Modal pop-over: any joystick press dismisses it (keyboard is
         // handled per-event in zxemu_handle_key).
-        if (joy & (uint8_t)~prev_joy) EMU.about_active = 0;
+        if ((joy & (uint8_t)~prev_joy) || pad_edge) EMU.about_active = 0;
+    } else if ((pad_edge & PAD_MENU) ||
+               (EMU.menu_active && (pad_edge & XPAD_EAST))) {
+        ui_toggle_menu();               // East only backs out of the menu
     } else if (EMU.menu_active) {
         // Drive the menu from the physical ST joystick too, edge-triggered
         // so one push is one step (the keyboard path is per-event above).
@@ -1474,9 +1463,10 @@ void zxemu_render_frame(void) {
         if (edge & 0x02) ui_go_next_prev_game(1);    // down
         if (edge & 0x04) ui_menu_adjust(-1);         // left
         if (edge & 0x08) ui_menu_adjust(1);          // right
-        if (edge & 0x80) ui_menu_select();           // fire
+        if ((edge & 0x80) || (pad_edge & XPAD_START))
+            ui_menu_select();                        // fire
     } else {
-        // Play: Kempston = cursor-key contribution | physical ST joystick.
+        // Play: Kempston = cursor-key contribution | ST joystick or pad.
         uint8_t kemp = zx_cursor_kempston;
         // Ignore the physical joystick for a few frames after the menu
         // closes so the fire that picked a game doesn't leak into play.
@@ -1486,10 +1476,21 @@ void zxemu_render_frame(void) {
             if (joy & 0x04) kemp |= ZX_JOYSTICK_LEFT;
             if (joy & 0x08) kemp |= ZX_JOYSTICK_RIGHT;
             if (joy & 0x80) kemp |= ZX_JOYSTICK_BTN;
+            enter = pad & XPAD_START;
         }
         zx_joystick(&EMU.zx, kemp);
     }
     prev_joy = joy;
+
+    // Start's Enter, on the edges only: the keyboard's own Return is
+    // pressed and released by zxemu_handle_key. Here rather than above so
+    // that the menu opening, or the pad going away, lets it go.
+    static bool pad_enter = false;
+    if (enter != pad_enter) {
+        if (enter) zx_key_down(&EMU.zx, ZX_KEY_ENTER);
+        else       zx_key_up(&EMU.zx, ZX_KEY_ENTER);
+        pad_enter = enter;
+    }
 
     // Run the Spectrum for exactly one emulated frame, timed so the About
     // pop-over can report how much of the 20 ms PAL VBL budget the

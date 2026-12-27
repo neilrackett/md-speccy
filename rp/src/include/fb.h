@@ -1,15 +1,17 @@
 /**
  * File: fb.h
- * Description: Framebuffer module — owns the single 32 KB cartridge
+ * Description: Framebuffer module — owns the single 24 KB cartridge
  *              framebuffer the m68k reads each VBL.
  *
  * Single-FB design: there is exactly one framebuffer in
- * the shared region (`$FA8300`, 32 KB, 320x200x4bpp). Double-buffering
- * happens on the ST side; the RP just writes into this one buffer.
+ * the shared region (`$FAA000`, 24 KB, 256x192x4bpp: the picture without
+ * its border). Double-buffering happens on the ST side; the RP just
+ * writes into this one buffer.
  *
  * The RP writes ST planar data straight into it (no chunky buffer, no
- * planar scratch copy): call fb_wait_vbl(), then write through an
- * fb_cursor_t, bottom rows first (see fb_wait_vbl for why).
+ * planar scratch copy): call fb_wait_vbl(), then write rows through
+ * fb_row() and fb_row_group(), bottom rows first (see fb_wait_vbl for
+ * why).
  */
 
 #ifndef FB_H
@@ -42,8 +44,8 @@ struct FB_SCREEN {
 
 extern struct FB_SCREEN fb_screen;
 
-/* Built-in 320x200 4 bpp Atari ST low-res mode. Defined in fb.c. */
-extern const struct FB_MODE fb_mode_320x200;
+/* The Spectrum's picture, 256x192 at 4 bpp. Defined in fb.c. */
+extern const struct FB_MODE fb_mode_picture;
 
 /**
  * @brief Populate `fb_screen` from a mode descriptor and launch the
@@ -61,12 +63,12 @@ void fb_clear(void);
  *         framebuffer to the ST screen (its VBLSYNC ack, a cart-bus read
  *         at $FB8400), pacing the caller to the 50 Hz VBL.
  *
- *         On return the cart FB is free: the m68k is idle until the next
- *         VBL. Its next blit then reads the cart FB from offset 0 upward
- *         over most of the frame, and cart offset 0 holds the image's
- *         BOTTOM chunk (the chunks are reversed), so it copies the image
- *         bottom-up. Writing bottom rows first keeps the RP ahead of it
- *         even when the writes run past the VBL. A ~60 ms timeout (safety
+ *         On return the cart FB is free: the m68k does not read it again
+ *         until the next VBL. Its next blit then reads it from offset 0
+ *         upward over most of the frame, and cart offset 0 holds the
+ *         picture's BOTTOM row, so it copies the picture bottom-up.
+ *         Writing bottom rows first keeps the RP ahead of it even when
+ *         the writes run past the VBL. A ~60 ms timeout (safety
  *         net for "m68k not running", e.g. at boot) keeps the RP from
  *         hanging. The ROM3 ring is drained while waiting, so IKBD stays
  *         live. */
@@ -80,59 +82,26 @@ void fb_wait_vbl(void);
 void fb_pump_rom3(void);
 
 /* ---------------------------------------------------------------------
- * Cart-FB write cursor over consecutive 16-pixel groups.
+ * Writing the picture. The cart FB holds it bottom row first, and each
+ * row in three groups in reverse order (see "Framebuffer" in
+ * cart_shared.h); these two hide that.
  *
- * The image is ST low-res planar: byte offset `row * 160 + group * 8`,
- * then one word per plane, plane 0 first. In the cart FB its 48-byte
- * chunks are stored in reverse order for the m68k's predec MOVEM blit,
- * with the last CART_FB_CHUNK_TAIL bytes in natural order -- see
- * "Framebuffer chunk layout for the m68k MOVEM blit" in cart_shared.h.
- * A group (8 bytes) never straddles a chunk (8 divides 48 and 160), so
- * the cursor writes whole groups and only re-aims at a chunk boundary,
- * where the next image chunk sits 48 bytes *below* the current one.
- *
- * Each group is written as two 32-bit stores: `lo` = plane 0 | plane 1
- * << 16 and `hi` = plane 2 | plane 3 << 16, each plane a uint16 whose
- * bit 15 is the leftmost pixel. The cart bus presents each uint16 as
- * the ST's big-endian word, so no byte swapping is needed.
+ * A row is 16 groups of 16 pixels, left to right. Each is written as two
+ * 32-bit stores, plane 0 | plane 1 << 16 and then plane 2 | plane 3 << 16,
+ * each plane a uint16 whose bit 15 is the leftmost pixel. The cart bus
+ * presents each uint16 as the ST's big-endian word, so no byte swapping
+ * is needed.
  * ------------------------------------------------------------------- */
-typedef struct {
-  uint32_t *p;   /* cart-FB address of the next group */
-  uint32_t o;    /* its image byte offset */
-  uint32_t left; /* groups left in the current chunk, this one included */
-} fb_cursor_t;
 
-/* Aim the cursor at image byte offset `o` (a multiple of 8). */
-static inline void fb_cursor_seek(fb_cursor_t *c, uint32_t o) {
-  uint8_t *fb = (uint8_t *)fb_screen.framebuffer;
-  c->o = o;
-  if (o >= CART_FB_CHUNK_COVERED) {  // natural-order tail
-    c->p = (uint32_t *)(fb + o);
-    c->left = UINT32_MAX;
-    return;
-  }
-  const uint32_t k = o / CART_FB_CHUNK_BYTES;
-  const uint32_t w = o - k * CART_FB_CHUNK_BYTES;
-  c->p = (uint32_t *)(fb + (CART_FB_CHUNK_COUNT - 1u - k) *
-                               CART_FB_CHUNK_BYTES + w);
-  c->left = (CART_FB_CHUNK_BYTES - w) / 8u;
+/* Picture row `y` (0 = top). */
+static inline uint32_t *fb_row(uint32_t y) {
+  return (uint32_t *)fb_screen.framebuffer +
+         (CART_FB_PIC_ROWS - 1u - y) * (CART_FB_PIC_ROW_BYTES / 4u);
 }
 
-/* Write one 16-pixel group and advance to the next one in image order. */
-static inline void fb_cursor_put(fb_cursor_t *c, uint32_t lo, uint32_t hi) {
-  c->p[0] = lo;
-  c->p[1] = hi;
-  c->o += 8u;
-  if (--c->left) {
-    c->p += 2;
-  } else if (c->o < CART_FB_CHUNK_COVERED) {
-    // Just wrote the chunk's last group (at +40); the next image chunk
-    // starts 48 bytes before this chunk's start.
-    c->p -= (40u + CART_FB_CHUNK_BYTES) / 4u;
-    c->left = CART_FB_CHUNK_BYTES / 8u;
-  } else {
-    fb_cursor_seek(c, c->o);
-  }
+/* The two longwords of its 16-pixel group `g` (0 = leftmost). */
+static inline uint32_t *fb_row_group(uint32_t *row, uint32_t g) {
+  return row + 2u * (g < 4u ? 12u + g : g < 10u ? 2u + g : g - 10u);
 }
 
 #ifdef __cplusplus

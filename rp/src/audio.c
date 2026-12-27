@@ -42,8 +42,8 @@
  * switches the per-VBL refill size, and the fill callback keys off
  * audio_get_mode() to produce the matching format:
  *  - AUDIO_MODE_YM: 5,585 Hz, 112 samples/VBL x 2 B (vA,vB) = 224 B
- *    (m68k Timer-B, TBDR=110 /4 prescaler; ~800 B of the cart buffer
- *    stays as overrun headroom).
+ *    (m68k Timer-B, TBDR=110 /4 prescaler), alternately into the two
+ *    banks of the cart buffer.
  *  - AUDIO_MODE_DMA: 25,033 Hz, 500 samples/VBL x 1 B (signed) = 500 B.
  *  - AUDIO_MODE_SILENT: 500 B of zeros until the first report arrives
  *    (zeros are silence for both the DMA and YM readers).
@@ -281,33 +281,60 @@ int audio_play_yms_file(const char *path) {
   return 0;
 }
 
-/* VBL-synced refill. The scan cursor is the timer's own, separate from
- * commemul_poll's read index, so peeking for the ack steals nothing
- * from the main loop's IKBD demux. A fill is never repeated within
- * 5 ms, in case an ack is seen twice across a scan boundary.
+/* VBL-synced refill. The scan cursors are the timer's own, separate from
+ * commemul_poll's read index, so peeking steals nothing from the main
+ * loop's IKBD demux. A fill is never repeated within 5 ms, in case an
+ * ack is seen twice across a scan boundary.
  *
  * This exists because the refill cadence must not depend on how long an
  * emulated frame takes. The m68k drains its 224 B (YM) or ~500 B (DMA)
  * every 20 ms regardless; when the main loop ran slower than the VBL it
  * skipped fills and the m68k replayed a stale buffer -- the "farty"
- * distortion. A 1 ms timer that fires right after the m68k's end-of-blit
- * ack refills on every VBL however slow the frame, and can never tear
- * under the m68k's copy. */
+ * distortion. A 1 ms timer refills on every VBL however slow the frame.
+ *
+ * What it waits for depends on who reads the buffer. With DMA sound the
+ * m68k copies it out once a VBL, just before its end-of-blit ack, so the
+ * refill follows the ack and can never tear under that copy. Without,
+ * the Timer-B handler plays it in place for the whole of the VBL, so
+ * there are two banks: the m68k changes bank in its VBL interrupt and
+ * says which one it is on now with a read at the bank's tick window
+ * (YMTICK_BANK0 / YMTICK_BANK1 in userfw.s), and the refill goes to the
+ * other, a whole VBL before it is played. */
 #define AUDIO_VBLSYNC_HIBYTE 0x8400u
+#define AUDIO_YMTICK0_HIBYTE 0x9C00u
+#define AUDIO_YMTICK1_HIBYTE 0x9E00u
 #define AUDIO_MIN_FILL_GAP_US 5000u
 
 static repeating_timer_t s_vbl_timer;
 static uint32_t s_scan_cursor;
+static uint32_t s_tick_cursor[2];
 static int s_vbl_timer_core = -1; /* -1 off, else the core the IRQ runs on */
 static alarm_pool_t *s_core1_pool;
 
 static bool __not_in_flash_func(audio_vbl_timer_cb)(repeating_timer_t *rt) {
   (void)rt;
   const uint32_t t0 = time_us_32();
-  if (commemul_scan(&s_scan_cursor, AUDIO_VBLSYNC_HIBYTE) && s_fill_cb) {
-    if (t0 - s_last_frame_us >= AUDIO_MIN_FILL_GAP_US) {
-      s_last_frame_us = t0;
-      s_fill_cb(s_audio_buf, s_fill_bytes);
+  const bool ack = commemul_scan(&s_scan_cursor, AUDIO_VBLSYNC_HIBYTE);
+  const bool on_bank0 = commemul_scan(&s_tick_cursor[0], AUDIO_YMTICK0_HIBYTE);
+  const bool on_bank1 = commemul_scan(&s_tick_cursor[1], AUDIO_YMTICK1_HIBYTE);
+  uint8_t *buf = NULL;
+  if (s_audio_mode != AUDIO_MODE_YM) {
+    if (ack) buf = s_audio_buf;
+  } else if (on_bank0) {
+    buf = s_audio_buf + CART_AUDIO_YM_BANK_BYTES;
+  } else if (on_bank1) {
+    buf = s_audio_buf;
+  }
+  if (buf && s_fill_cb && t0 - s_last_frame_us >= AUDIO_MIN_FILL_GAP_US) {
+    s_last_frame_us = t0;
+    s_fill_cb(buf, s_fill_bytes);
+    if (s_audio_mode == AUDIO_MODE_YM) {
+      /* The end-of-bank mark: the last sample again, with bit 7 set. The
+       * YM ignores that bit, so a VBL interrupt that comes a sample late
+       * holds the level; with an Xpad driver holding it off for longer,
+       * the Timer-B handler changes bank there (userfw_timerb_xpad). */
+      buf[s_fill_bytes] = buf[s_fill_bytes + 1u] =
+          (uint8_t)(0x80u | buf[s_fill_bytes - 1u]);
     }
   }
   return true;
@@ -328,7 +355,7 @@ static void core1_start_timer_job(void *arg) {
 
 void audio_start_vbl_timer(int core) {
   if (s_vbl_timer_core >= 0) return;
-  s_scan_cursor = 0;
+  s_scan_cursor = s_tick_cursor[0] = s_tick_cursor[1] = 0;
   if (core == 1) {
     fb_core1_dispatch(core1_start_timer_job, NULL);
     fb_core1_wait();

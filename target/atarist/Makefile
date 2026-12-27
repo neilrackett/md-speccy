@@ -56,7 +56,11 @@ prepare: clean
 
 clean-compile : clean main.o userfw.o
 
+# main.s prints a boot banner: write version.inc from version.txt for it,
+# so the version the user reads always matches the build. Three lines, each
+# within low res's 40 columns, and a blank line after them.
 main.o: prepare
+	printf 'banner_txt:\tdc.b 13,10,"MD/Speccy $(VERSION)",13,10\n\tdc.b "GPLv3 (c)2026 Neil Rackett",13,10\n\tdc.b "neilrackett.com/atarist",13,10,13,10,0\n\teven\n' > $(SOURCES_DIR)/version.inc
 	$(VASM) $(VASMFLAGS) $(SOURCES_DIR)/main.s -o $(BUILD_DIR)/main.o
 
 userfw.o: prepare

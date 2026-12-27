@@ -154,7 +154,7 @@ typedef struct {
     uint32_t display_ram_bank;
     kbd_t kbd;
     mem_t mem;
-    uint64_t pins;
+    uint32_t pins;
     uint64_t freq_hz;
     bool valid;
     /* MODIFIED (md-speccy): 8 banks again for the 128 (zx2040 kept 3).
@@ -322,54 +322,14 @@ static const uint8_t _zx_ay_reg_mask[16] = {
     0x1F, 0x1F, 0x1F, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF,
 };
 
-/* MODIFIED (md-speccy): the per-tick path (_zx_tick + zx_exec, with the
-   mem.h accessors inlined into them) is compiled -O2 like z80_tick in
-   z80.h -- pure CPU-bound work, and this code lives in flash so the
-   size cost is free. */
+/* MODIFIED (md-speccy): the frame loop (zx_exec and _zx_io) is compiled -O2
+   like z80_run in z80.h: it is pure CPU-bound work. */
 #pragma GCC push_options
 #pragma GCC optimize("O2")
-static uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
-    pins = z80_tick(&sys->cpu, &sys->mem, pins);
-
-    // video decoding and vblank interrupt
-    if (--sys->scanline_counter <= 0) {
-        // We don't do any actual video decoding: the emulator
-        // reads directly from the Spectrum video RAM. Yet we
-        // have to track which scanline our non-existing CRT
-        // is decoding, and request the vertical blank interrupt
-        // when we are at the end.
-        sys->scanline_counter += sys->scanline_period;
-        if (sys->scanline_y++ >= sys->frame_scan_lines) {
-            // start new frame, request vblank interrupt
-            sys->scanline_y = 0;
-            sys->blink_counter++;
-            // request vblank interrupt
-            pins |= Z80_INT;
-            // hold the INT pin for 32 ticks (MODIFIED (md-speccy): 36 on
-            // the 128, as on the real machine)
-            sys->int_counter = (ZX_TYPE_128 == sys->type) ? 36 : 32;
-        }
-    }
-
-    // clear INT pin after 32 ticks
-    if (pins & Z80_INT) {
-        if (--sys->int_counter < 0) {
-            pins &= ~Z80_INT;
-        }
-    }
-
-    if (pins & Z80_MREQ) {
-        // a memory request
-        // FIXME: 'contended memory'
-        const uint16_t addr = Z80_GET_ADDR(pins);
-        if (pins & Z80_RD) {
-            Z80_SET_DATA(pins, mem_rd(&sys->mem, addr));
-        }
-        else if (pins & Z80_WR) {
-            mem_wr(&sys->mem, addr, Z80_GET_DATA(pins));
-        }
-    }
-    else if (pins & Z80_IORQ) {
+/* MODIFIED (md-speccy): the port half of upstream's _zx_tick(). The memory
+   half is in z80_run(), the raster half in zx_exec(). */
+static uint32_t __attribute__((noinline)) __not_in_flash_func(_zx_io)(zx_t* sys, uint32_t pins) {
+    {
         if ((pins & Z80_A0) == 0) {
             /* Spectrum ULA (...............0)
                 Bits 5 and 7 as read by INning from Port 0xfe are always one
@@ -440,14 +400,13 @@ static uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     return pins;
 }
 
-/* MODIFIED (md-speccy): RAM-resident like z80_tick -- not for XIP reasons
-   but to kill the flash->RAM veneer on the z80_tick call, which fires
-   once per emulated tick (~47k times per frame, ~0.5-1 ms of thunk
-   overhead). _zx_tick and the mem.h accessors inline into this. */
+/* MODIFIED (md-speccy): RAM-resident like z80_run. Upstream ran the raster,
+   INT and beeper checks after every tick; this runs the CPU up to the next
+   tick at which any of them has something to do. */
 uint32_t __not_in_flash_func(zx_exec)(zx_t* sys, uint32_t micro_seconds) {
     CHIPS_ASSERT(sys && sys->valid);
     const uint32_t num_ticks = clk_us_to_ticks(sys->freq_hz, micro_seconds);
-    uint64_t pins = sys->pins;
+    uint32_t pins = sys->pins;
     /* MODIFIED (md-speccy): from the model (63 top border lines on the 128) */
     const uint32_t last_bitmap_scanline = sys->top_border_scanlines + 192;
 
@@ -464,30 +423,50 @@ uint32_t __not_in_flash_func(zx_exec)(zx_t* sys, uint32_t micro_seconds) {
     // For games with specific needs, we will override the scanline period
     // to give them a bit of extra time, or less time if they start deleting
     // the old sprites too early.
-    for (uint32_t tick = 0; tick < num_ticks || sys->scanline_y != last_bitmap_scanline; tick++) {
-        pins = _zx_tick(sys, pins);
+    uint32_t tick = 0;
+    while (tick < num_ticks || sys->scanline_y != last_bitmap_scanline) {
+        /* Ticks up to and including the next one that has anything to do
+           besides the CPU and its bus cycle: a beeper sample (every 16th
+           tick), the end of a scanline, or the requested end. While INT
+           is asserted, one at a time. */
+        uint32_t n = 1;
+        if (!(pins & Z80_INT)) {
+            n = ((0u - tick) & 15u) + 1u;
+            if (n > (uint32_t)sys->scanline_counter) n = (uint32_t)sys->scanline_counter;
+            if (tick < num_ticks && n > num_ticks - tick) n = num_ticks - tick;
+        }
+        tick += n;
+        sys->scanline_counter -= (int)n;
+        do {
+            pins = z80_run(&sys->cpu, &sys->mem, pins, &n);
+            if (pins & Z80_IORQ) {
+                pins = _zx_io(sys, pins);
+            }
+        } while (n);
 
-        // Audio buffer handling.
-        if (SPEAKER_PIN != -1 && !(tick & 0xf)) {
-            // Fill sample.
-            sys->audiobuf[sys->audiobuf_byte] &=
-                ~(((uint32_t)1)<<sys->audiobuf_bit);
-            sys->audiobuf[sys->audiobuf_byte] |=
-                sys->beeper_state<<sys->audiobuf_bit;
-
-            // Go to next byte/bit
-            sys->audiobuf_bit = (sys->audiobuf_bit+1) & 31; // Incr modulo 32.
-            if (sys->audiobuf_bit == 0)
-                sys->audiobuf_byte = (sys->audiobuf_byte+1) & (AUDIOBUF_LEN-1);
-
-            // Buffer full (back to zero after increment)? Set the timestamp
-            // and ping the other thread that plays the samples.
-            if ((sys->audiobuf_byte == 0 ||
-                 sys->audiobuf_byte == AUDIOBUF_LEN/2) &&
-                 sys->audiobuf_bit == 0)
-            {
-                // audiobuf_notify will be cleared by other thread.
-                sys->audiobuf_notify = sys->audiobuf_byte == 0 ? 2 : 1;
+        if (sys->scanline_counter <= 0) {
+            sys->scanline_counter += sys->scanline_period;
+            if (sys->scanline_y++ >= sys->frame_scan_lines) {
+                sys->scanline_y = 0;
+                sys->blink_counter++;
+                pins |= Z80_INT;
+                sys->int_counter = (ZX_TYPE_128 == sys->type) ? 36 : 32;
+            }
+        }
+        if (pins & Z80_INT) {
+            if (--sys->int_counter < 0) {
+                pins &= ~Z80_INT;
+            }
+        }
+        if (SPEAKER_PIN != -1 && !((tick - 1) & 0xf)) {
+            uint32_t *w = &sys->audiobuf[sys->audiobuf_byte];
+            const uint32_t bit = sys->audiobuf_bit;
+            *w = (*w & ~((uint32_t)1 << bit)) | ((uint32_t)sys->beeper_state << bit);
+            sys->audiobuf_bit = (bit + 1) & 31;
+            if (sys->audiobuf_bit == 0) {
+                sys->audiobuf_byte = (sys->audiobuf_byte + 1) & (AUDIOBUF_LEN - 1);
+                if (sys->audiobuf_byte == 0 || sys->audiobuf_byte == AUDIOBUF_LEN/2)
+                    sys->audiobuf_notify = sys->audiobuf_byte == 0 ? 2 : 1;
             }
         }
     }

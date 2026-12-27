@@ -4,7 +4,7 @@
  *
  * File: emul.c
  * Description: Boot path + main loop for the ZX Spectrum port. Brings up
- *              the cartridge bus emulator, the 320x200 framebuffer, the
+ *              the cartridge bus emulator, the cart framebuffer, the
  *              ROM3 command-capture ring, the SD card and the audio
  *              buffer, then hands off to the emulator (zxemu.c): drain
  *              IKBD -> feed keys -> render one Spectrum frame per VBL ->
@@ -34,6 +34,7 @@
 #include "select.h"
 #include "settings/settings.h"
 #include "target_firmware.h"
+#include "xpadin.h"
 #include "zxemu.h"
 
 /* Cart-corruption canary: the first 16 bytes of the served cart region
@@ -85,8 +86,10 @@ void emul_start() {
   ERASE_FIRMWARE_IN_RAM();
   COPY_FIRMWARE_TO_RAM((uint16_t *)target_firmware, target_firmware_length);
 
-  // IKBD ring before commemul (its producer runs from the main loop).
+  // IKBD ring and Xpad receiver before commemul (their producer runs
+  // from the main loop).
   ikbd_init();
+  xpadin_init();
 
   // Cartridge ROM4 read engine (served by chained DMA -> PIO, no CPU).
   if (init_romemul(false) < 0) {
@@ -99,9 +102,9 @@ void emul_start() {
     panic("commemul_init failed");
   }
 
-  // 320x200 4bpp cart framebuffer (fb_screen). This also launches the
-  // Core 1 job worker that the audio refill timer is started on.
-  if (fb_init(&fb_mode_320x200) < 0) {
+  // The cart framebuffer (fb_screen). This also launches the Core 1 job
+  // worker that the audio refill timer is started on.
+  if (fb_init(&fb_mode_picture) < 0) {
     panic("fb_init failed");
   }
   DPRINTF("fb_init OK\n");

@@ -28,8 +28,6 @@
  * truth, must match target/atarist/src/main.s):
  *
  *   $FA0000  CARTRIDGE             m68k header + code (max 16 KB).
- *                                  Includes the unrolled MOVEM-loop
- *                                  block (fbdrv) at offset $2000.
  *   $FA4000  CMD_MAGIC_SENTINEL    4 B  (m68k polls here for
  *                                        NOP / RESET / BOOT_GEM / START)
  *   $FA4004  (reserved)            8 B  (was RANDOM_TOKEN +
@@ -46,9 +44,11 @@
  *                                        YM, see CART_AY_OFFSET)
  *   $FA4520  SPEAKER              2 B  (TT internal speaker on/off, see
  *                                        CART_SPEAKER_OFFSET)
- *   $FA4522  (free)                    up to the RP-only .cart_app_free
+ *   $FA4522  BORDER               2 B  (border colour, see
+ *                                        CART_BORDER_OFFSET)
+ *   $FA4524  (free)                    up to the RP-only .cart_app_free
  *                                        section at $FA4800
- *   $FA8300  FRAMEBUFFER          32 KB (320x200 4 bpp low-res)
+ *   $FAA000  FRAMEBUFFER          24 KB (the 256x192 picture, 4 bpp)
  *   $FAFFFF  end of region
  */
 #define CART_CARTRIDGE_CODE_SIZE         0x4000  /* 16 KB cart-image budget */
@@ -75,15 +75,16 @@
 #define CART_PALETTE_ENTRIES             16
 #define CART_PALETTE_SIZE                (CART_PALETTE_ENTRIES * 2)  /* 32 B */
 
-/* Audio sample buffer. Single-channel YM2149 ch A 4-bit DAC: each
- * byte holds a YM volume nibble (0..15) in its low 4 bits. The m68k
- * Timer-B IRQ handler fires at ~6.27 kHz and reads one byte per
- * fire, wrapping the read pointer at CART_AUDIO_BUFFER_SIZE. The
- * RP-side audio.c fills the buffer with samples mapped through a
- * logarithmic LUT (linear PCM -> closest matching YM volume). */
+/* Audio sample buffer. With DMA sound, up to 512 signed bytes from its
+ * start, which the m68k copies out each VBL. Without, (vA, vB) pairs of
+ * YM volumes that the m68k's Timer-B handler plays in place, from two
+ * banks CART_AUDIO_YM_BANK_BYTES apart: it changes bank every VBL and
+ * tells the RP which one it is on (the YM tick windows, audio.c), so the
+ * RP always refills the one that is not playing. */
 #define CART_AUDIO_BUFFER_OFFSET                                              \
   (CART_SHARED_VARIABLES_OFFSET + (CART_SHARED_VARIABLES_SLOTS * 4))
 #define CART_AUDIO_BUFFER_SIZE           1024
+#define CART_AUDIO_YM_BANK_BYTES         0x200  /* YM_BANK_BYTES in userfw.s */
 
 /* APP_FREE arena starts after the audio buffer. */
 #define CART_APP_FREE_OFFSET                                                  \
@@ -115,6 +116,14 @@
  * stay below the RP-only .cart_app_free section. */
 #define CART_SPEAKER_OFFSET              (CART_AY_OFFSET + CART_AY_SIZE)  /* $4520 */
 
+/* The Spectrum's border ($FA4522): one word, the palette index (0-15) of
+ * the 32 pixels either side of the picture and the 4 rows above and below
+ * it. Published by the RP with every frame; the m68k fills each of its
+ * two screen pages when that page's border is not this colour (userfw.s
+ * ufw_border). Must match BORDER_ADDR in userfw.s, and stay below the
+ * RP-only .cart_app_free section. */
+#define CART_BORDER_OFFSET               (CART_SPEAKER_OFFSET + 2)  /* $4522 */
+
 /* Tag a buffer into the .cart_app_free linker section -- the unused
  * RAM between APP_FREE and the framebuffer inside the shared region
  * (see memmap_rp.ld), reclaimed so the 192 KB main RAM region can hold
@@ -127,72 +136,29 @@
 #define __cart_app_free(name) \
   __attribute__((section(".cart_app_free." name)))
 
-/* Framebuffer sized for low-res 4 bpp (320 x 200 = 32000 bytes). Sits
- * flush against the top of the 64 KB region: end = $FB0000 exactly,
- * start = $FB0000 - 32000 = $FA8300. APP_FREE's upper bound is
- * implicitly the framebuffer base. */
-#define CART_FRAMEBUFFER_SIZE         32000
-#define CART_FRAMEBUFFER_OFFSET       (0x10000 - CART_FRAMEBUFFER_SIZE)
-#define CART_REGION_END               0x10000  /* 64 KB shared region top */
-
 /* ---------------------------------------------------------------------
- * Framebuffer chunk layout for the m68k MOVEM blit
+ * Framebuffer: the Spectrum's 256x192 picture only, ST low-res planar,
+ * 128 bytes a row, flush against the top of the 64 KB region. The border
+ * around it is not here: it is one colour, so the m68k fills it in itself
+ * when CART_BORDER_OFFSET says it has changed. That is a fifth less for
+ * the m68k to copy every VBL, which is the time an Xpad driver needs on a
+ * plain ST (see AGENTS.md, "Framebuffer pipeline").
  *
- * The m68k FBDRV_INLINE macro copies the cart framebuffer into a
- * hidden ST screen page using a fully unrolled
+ * The m68k's FBDRV_INLINE macro reads this from offset 0 upwards, twelve
+ * longwords (48 bytes) at a time, and stores each group with a predec
+ * MOVEM, so the groups land on the screen from the END of the picture to
+ * its START. Rows are therefore stored bottom row first, and within a row
+ * the groups are reversed too: bytes 80-127 of the row, then 32-79, then
+ * 0-31 (eight longwords), each group's own bytes in natural order.
  *
- *     movem.l (a6)+, d0-d7/a1-a4        ; read 48 bytes
- *     movem.l d0-d7/a1-a4, -(a5)        ; predec store, reverse-order
- *
- * pair per iteration (A0 and A7 omitted from the list: A0 is the
- * dedicated Timer-B audio buffer pointer, A7 keeps the supervisor
- * SP valid so IRQs may fire during the macro). The predec store
- * mode is 4 cycles per iter faster than `d16(a5)` displacement mode
- * (8+8n vs 12+8n on 68000), but it writes each 12-longword group in
- * REVERSE memory order relative to the source -- chunks land in the
- * destination screen page from the END (page+31968) down to the
- * START (page+0).
- *
- * For the screen to display the correct image, the cart-FB at
- * $FA8300 must therefore be laid out with the image's 48-byte chunks
- * already pre-reversed:
- *
- *     cart-FB chunk K (bytes K*48 .. K*48+47)
- *       holds image chunk (665-K)
- *
- *   i.e.:
- *     cart-FB bytes      0 ..    47   <-- image bytes 31920 .. 31967
- *     cart-FB bytes     48 ..    95   <-- image bytes 31872 .. 31919
- *     ...
- *     cart-FB bytes  31920 .. 31967   <-- image bytes     0 ..    47
- *     cart-FB bytes  31968 .. 31999   <-- natural-order 32-byte tail
- *
- * Within each 48-byte chunk the bytes are in natural order; only the
- * chunk-level sequence is reversed.
- *
- * The 32-byte tail at image bytes 31968..31999 (= last 64 pixels of
- * scanline 199) is handled by a separate small `d16(a5)` MOVEM
- * after the main predec unroll, so the RP leaves those bytes in
- * NATURAL (non-reversed) order at cart-FB[31968..31999].
- *
- * Chunks DO NOT align with scanlines (LCM(48, 160) = 480), so this
- * is not a simple row reversal -- each m68k chunk covers exactly
- * scanline (112 pixels at 4 bpp) and may span row boundaries. The
- * RP writes the reversed layout directly, a 16-pixel group (8 bytes,
- * which never straddles a chunk) at a time, through fb_cursor_t in
- * fb.h -- there is no planar staging copy.
- *
- * Cost / benefit:
- *   - m68k saves ~4 cyc/iter * 571 iters = ~2284 cyc / VBL (~285 us)
- *   - m68k boot adds one `lea (FB_CHUNK_COVERED)(a5), a5` per VBL (~12 cyc)
- *   - RP: a chunk-boundary check per group in fb_cursor_put
- */
-#define CART_FB_CHUNK_BYTES           48   /* size of one m68k MOVEM-burst group (12 longwords; A0 and A7 omitted -- A0 is the dedicated Timer-B audio pointer, A7 is the SP) */
-#define CART_FB_BLIT_LINES            200  /* must match FB_COPY_LINES in target/atarist/src/userfw.s */
-#define CART_FB_BLIT_BYTES            (CART_FB_BLIT_LINES * 160)  /* total bytes the m68k blits per VBL (160 = ST 4bpp scanline) */
-#define CART_FB_CHUNK_COUNT           (CART_FB_BLIT_BYTES / CART_FB_CHUNK_BYTES)  /* iterations of the unrolled MOVEM-pair */
-#define CART_FB_CHUNK_COVERED         (CART_FB_CHUNK_BYTES * CART_FB_CHUNK_COUNT)
-#define CART_FB_CHUNK_TAIL            (CART_FB_BLIT_BYTES - CART_FB_CHUNK_COVERED)  /* bytes copied by the m68k via d16(a5) MOVEM after the main predec unroll */
+ * fb_row() and fb_row_group() in fb.h are the only code that knows this.
+ * Must match FB_PIC_* and UFW_FB_SRC in target/atarist/src/userfw.s. */
+#define CART_FB_PIC_WIDTH             256
+#define CART_FB_PIC_ROWS              192
+#define CART_FB_PIC_ROW_BYTES         (CART_FB_PIC_WIDTH / 2)   /* 4 bpp */
+#define CART_FRAMEBUFFER_SIZE         (CART_FB_PIC_ROWS * CART_FB_PIC_ROW_BYTES)
+#define CART_FRAMEBUFFER_OFFSET       (0x10000 - CART_FRAMEBUFFER_SIZE)  /* $A000 */
+#define CART_REGION_END               0x10000  /* 64 KB shared region top */
 
 /* RP→m68k command sentinel values. The m68k polls the longword at
  * CART_CMD_SENTINEL_OFFSET; non-zero values steer it out of the

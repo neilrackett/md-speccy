@@ -1,6 +1,6 @@
 #include "include/gconfig.h"
 
-static SettingsConfigEntry defaultEntries[] = {
+static const SettingsConfigEntry defaultEntries[] = {
     {PARAM_APPS_FOLDER, SETTINGS_TYPE_STRING, "/apps"},
     {PARAM_APPS_CATALOG_URL, SETTINGS_TYPE_STRING,
      "http://atarist.sidecartridge.com/apps.json"},
