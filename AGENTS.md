@@ -1040,12 +1040,12 @@ when the core was still `z80_tick()`, one tick a call):
    from 64 to 32 bits, and the step dispatch from a `switch`, which GCC
    compiled to a tree of compares before several tables, to one table of
    16-bit offsets (`z80_steps.h`, which has to list every step in order).
-   **Simulated, not yet measured on hardware**: the release ELF in a
-   Cortex-M0+ cycle simulator went from 18.3-21.2 ms a frame to 7.7-10.3
-   over 11 games, worst frame 12.2; over 60 random TOSEC games the worst
-   frame went from 25.0 to 12.9. The simulator has the flash cache but
-   not the two cores and the cartridge DMA competing for SRAM, so expect
-   somewhat more in the About box.
+   **Measured on hardware** (v2.1.1): the About box shows `emu 7.5ms`,
+   `fps 50`. In a Cortex-M0+ cycle simulator the release ELF went from
+   18.3-21.2 ms a frame to 7.7-10.3 over 11 games, worst frame 12.2; over
+   60 random TOSEC games the worst frame went from 25.0 to 12.9. The
+   simulator has the flash cache but not the two cores and the cartridge
+   DMA competing for SRAM, which by that one figure costs little.
 
 A change to the core must not change the machine: compare it with the
 old core on the host, pictures and machine state, over real games and
