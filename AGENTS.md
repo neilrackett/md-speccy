@@ -140,7 +140,8 @@ their triggers commented out, so nothing ran automatically).
   token; no UUID secret, so it works from forks and builds under the
   sample UUID.
 - `.github/workflows/release.yml` — **rolling release on every push to
-  `main`** (not `v*` tags any more): builds, tags `version.txt`, moves
+  `main`** (not `v*` tags any more): builds, tags `version.txt` (unless
+  GitHub has that tag already, after a push without a version bump), moves
   the lightweight `latest` tag, and clobbers the two assets on the
   existing `latest` GitHub Release (title and body untouched). The app
   UUID comes from the `APP_UUID_KEY` secret.

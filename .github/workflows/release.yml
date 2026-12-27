@@ -91,13 +91,16 @@ jobs:
     - name: Tag the version and move latest
       run: |
         VERSION=$(tr -d '\r\n' < version.txt)
-        if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+        # Ask GitHub: the checkout is shallow and has no tags in it, and a
+        # push without a version bump finds its version tagged already.
+        if git ls-remote --exit-code origin "refs/tags/$VERSION" >/dev/null; then
           echo "Tag $VERSION already exists; leaving it where it is."
         else
           git tag "$VERSION"
+          git push origin "refs/tags/$VERSION"
         fi
         git tag -f latest
-        git push origin "refs/tags/$VERSION" +refs/tags/latest
+        git push origin +refs/tags/latest
 
     - name: Replace the binaries on the latest release
       env:
