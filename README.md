@@ -58,7 +58,7 @@ South is the button nearest you (A on an Xbox pad, cross on a PlayStation one) a
 
 ### Starting it from the desktop
 
-MD/Speccy starts by itself when your ST boots. To go to the desktop instead, hold either **Shift** key as it boots. You can then start MD/Speccy at any time by opening the cartridge's drive (the lower-case `c`) and running **MDSPECCY.TOS**; the menu's **exit** item brings you back to the desktop. If there's no icon for that drive, add one with **Install Disk Drive** in the desktop's Options menu, giving its letter as a lower-case `c`.
+MD/Speccy starts by itself when your ST boots, and any key or button skips the nr\_ logo. To go to the desktop instead, hold either **Shift** key as it boots. You can then start MD/Speccy at any time by opening the cartridge's drive (the lower-case `c`) and running **MDSPECCY.TOS**; the menu's **exit** item brings you back to the desktop. If there's no icon for that drive, add one with **Install Disk Drive** in the desktop's Options menu, giving its letter as a lower-case `c`.
 
 It uses the memory from 444 KB to 512 KB, so if an accessory or a resident program is already there it says so and leaves your ST as it was.
 

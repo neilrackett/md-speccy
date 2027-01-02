@@ -128,6 +128,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         fb_core1.c
         gconfig.c
         ikbd.c
+        logo.c
         hw_config.c
         palette.c
         zxemu.c

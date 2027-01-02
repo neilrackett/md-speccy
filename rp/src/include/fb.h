@@ -17,6 +17,7 @@
 #ifndef FB_H
 #define FB_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "cart_shared.h"
@@ -73,6 +74,11 @@ void fb_clear(void);
  *         hanging. The ROM3 ring is drained while waiting, so IKBD stays
  *         live. */
 void fb_wait_vbl(void);
+
+/** @brief True once the m68k has copied a VBL's picture, so the ST is
+ *         running userfw. Before that it is still booting, or at the
+ *         desktop. */
+bool fb_st_running(void);
 
 /** @brief Drain the ROM3 commemul ring once, routing each captured
  *         sample to the IKBD demux, the VBL frame-sync detector and the

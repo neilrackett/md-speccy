@@ -84,6 +84,8 @@ static void fb_rom3_dispatch(uint16_t sample) {
   xpadin_consume_rom3_sample(sample);
 }
 
+bool fb_st_running(void) { return s_vbl_seen != 0u; }
+
 void fb_pump_rom3(void) { commemul_poll(fb_rom3_dispatch); }
 
 void fb_wait_vbl(void) {

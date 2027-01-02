@@ -26,6 +26,7 @@
 #include "fb.h"
 #include "ff.h"
 #include "ikbd.h"
+#include "logo.h"
 #include "memfunc.h"
 #include "palette.h"
 #include "pico/stdlib.h"
@@ -143,6 +144,9 @@ void emul_start() {
 
   // Route Spectrum beeper audio out the YM2149.
   audio_set_fill_callback(zxemu_audio_fill);
+
+  // The nr_ logo, when the ST is there to see it. The menu is next.
+  logo_show();
 
   // Main loop:
   //   0. Re-arm the command sentinel to NOP (makes an exit's BOOT_GEM a

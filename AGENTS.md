@@ -422,7 +422,8 @@ kind of report and the value in the address's low bits:
   features here.
 - `emul.c` — **boot path + main loop, rewritten for MD/Speccy.** Brings
   up romemul / commemul / fb / palette / audio / SD, calls
-  `zxemu_init()`, installs `zxemu_audio_fill`, then loops:
+  `zxemu_init()`, installs `zxemu_audio_fill`, shows the logo
+  (`logo_show()`), then loops:
   `fb_pump_rom3()`, `ikbd_pump()`, drain keys → `zxemu_handle_key()`,
   `zxemu_render_frame()`. (The template's demo dispatcher was removed.)
 - `fb.c` / `fb.h` — the cart framebuffer (`fb_screen`), the VBL
@@ -430,6 +431,17 @@ kind of report and the value in the address's low bits:
   `fb_row_group()`, which know the reversed layout. The template's
   chunky buffer, c2p, blit/font primitives and boot demo frame were
   removed.
+- `logo.c` / `logo.h` — the nr_ logo, typed in over three seconds before
+  the menu. `logo_show()` is the last thing before the main loop. It
+  waits for the ST to be running `userfw.s` (`fb_st_running()`), as the
+  RP is up long before TOS gets to the cartridge, or sits at the desktop
+  until the app is run from there. A key or a button skips it and goes
+  no further: a button held down gets a black screen until it is let go,
+  as the menu would take it for a press. The artwork and timing are
+  those of `nr_logo.c` in the author's other ST programs; only
+  `square()`, `draw()` and `buttons()` differ between the MD apps that
+  have it. It writes the picture's rows itself, in the Spectrum's
+  palette, whose second black (8) is grey until it is done.
 - `fb_core1.c` — the Core 1 job worker (`fb_core1_dispatch`/`_wait`),
   launched by `fb_init()`. Its only client now is `audio.c`, which
   starts its refill timer on Core 1 through it.

@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.2
+
+- **The nr\_ logo** — types itself in before the menu. Any key or button
+  skips it.
+
 ## v2.1.0
 
 - **Gamepads** — a modern gamepad plays as a Kempston joystick through
